@@ -1,0 +1,13 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "leafmark-sync",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  // Request logs would record when you read, so they are off.
+  "observability": { "enabled": false },
+  "d1_databases": [
+    // Replace database_id with the id printed by `npx wrangler d1 create leafmark`.
+    { "binding": "DB", "database_name": "leafmark", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "migrations" }
+  ]
+}

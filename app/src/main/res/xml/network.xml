@@ -1,0 +1,2 @@
+<!-- Plain HTTP is allowed because home Calibre servers rarely have certificates. -->
+<network-security-config><base-config cleartextTrafficPermitted="true" /></network-security-config>

@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" tools:ignore="ScopedStorage" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <queries>
+        <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>
+        <intent><action android:name="android.intent.action.PROCESS_TEXT" /><data android:mimeType="text/plain" /></intent>
+        <intent><action android:name="android.intent.action.VIEW" /><data android:scheme="https" /></intent>
+    </queries>
+    <application
+        android:name=".core.App"
+        android:allowBackup="true"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:largeHeap="true"
+        android:requestLegacyExternalStorage="true"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.Leafmark"
+        android:networkSecurityConfig="@xml/network">
+        <activity android:name=".ui.MainActivity" android:exported="true" android:launchMode="singleTop" android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|uiMode">
+            <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent-filter>
+        </activity>
+        <!-- Books open inside the app: the reader sits on top of the library in the same task. -->
+        <activity android:name=".reader.ReaderActivity" android:exported="false" android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|uiMode|density" />
+        <activity android:name=".ui.OpenActivity" android:exported="true" android:theme="@style/Theme.Leafmark" android:excludeFromRecents="true" android:noHistory="false">
+            <intent-filter android:label="@string/open_with">
+                <action android:name="android.intent.action.VIEW" /><action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/epub+zip" /><data android:mimeType="application/pdf" /><data android:mimeType="application/x-mobipocket-ebook" />
+                <data android:mimeType="application/vnd.amazon.ebook" /><data android:mimeType="application/vnd.amazon.mobi8-ebook" /><data android:mimeType="application/x-fictionbook+xml" /><data android:mimeType="application/x-fictionbook" />
+                <data android:mimeType="image/vnd.djvu" /><data android:mimeType="image/x-djvu" /><data android:mimeType="application/djvu" />
+                <data android:mimeType="application/msword" /><data android:mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document" /><data android:mimeType="application/vnd.oasis.opendocument.text" />
+                <data android:mimeType="application/rtf" /><data android:mimeType="text/rtf" /><data android:mimeType="text/plain" /><data android:mimeType="text/markdown" /><data android:mimeType="text/html" />
+                <data android:mimeType="application/vnd.ms-htmlhelp" /><data android:mimeType="application/x-chm" />
+                <data android:mimeType="application/vnd.comicbook+zip" /><data android:mimeType="application/vnd.comicbook-rar" /><data android:mimeType="application/x-cbz" /><data android:mimeType="application/x-cbr" />
+                <data android:mimeType="application/octet-stream" />
+            </intent-filter>
+        </activity>
+        <service android:name=".reader.SpeakService" android:exported="false" android:foregroundServiceType="mediaPlayback" />
+        <receiver android:name=".ui.ContinueWidget" android:exported="false" android:label="@string/widget_label">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget" />
+        </receiver>
+        <!-- Translate.kt starts ML Kit itself, and only after a translation language is chosen. -->
+        <provider android:name="com.google.mlkit.common.internal.MlKitInitProvider" android:authorities="${applicationId}.mlkitinitprovider" tools:node="remove" />
+        <provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.files" android:exported="false" android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/files" />
+        </provider>
+    </application>
+</manifest>

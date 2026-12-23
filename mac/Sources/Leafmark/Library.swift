@@ -1,0 +1,174 @@
+import AppKit
+import Observation
+import PDFKit
+import SwiftUI
+
+/// Settings shared by every window.
+final class Settings: ObservableObject {
+    static let shared = Settings()
+    @AppStorage("theme") var theme = "day"
+    @AppStorage("followNight") var followNight = false
+    @AppStorage("font") var font = "serif"
+    @AppStorage("fontSize") var fontSize = 19.0
+    @AppStorage("lineHeight") var lineHeight = 1.5
+    @AppStorage("margin") var margin = 48.0
+    @AppStorage("gap") var gap = 0.4
+    @AppStorage("indent") var indent = 1.2
+    @AppStorage("align") var align = "justify"
+    @AppStorage("hyphens") var hyphens = true
+    @AppStorage("publisher") var publisher = false
+    @AppStorage("mode") var mode = "paged"
+    @AppStorage("columns") var twoColumns = true
+    @AppStorage("animate") var animate = true
+    @AppStorage("sort") var sort = "opened"
+    @AppStorage("folders") var folders = ""
+    @AppStorage("translateTo") var translateTo = ""
+    @AppStorage("voice") var voice = ""
+    @AppStorage("rate") var rate = 0.5
+    @AppStorage("sleepMinutes") var sleepMinutes = 45
+    var folderList: [String] { get { folders.split(separator: "\n").map(String.init) } set { folders = newValue.joined(separator: "\n") } }
+}
+
+@MainActor @Observable final class Library {
+    static let shared = Library()
+    nonisolated static let types = ["epub", "pdf", "mobi", "azw", "azw3", "prc", "fb2", "fbz", "djvu", "djv", "doc", "docx", "odt", "rtf", "chm", "cbz", "cbr", "txt", "md", "markdown", "html", "htm", "xhtml", "zip"]
+    /// Folders are not searched for plain text files, which are rarely books.
+    private nonisolated static let scanned = Set(types).subtracting(["txt", "md", "markdown", "html", "htm", "xhtml", "zip"])
+
+    private(set) var books: [Book] = []
+    private(set) var shelves: [Shelf] = []
+    private(set) var links: [Int64: Set<Int64>] = [:]
+    private(set) var version = 0
+    var cloudStatus = CloudStatus()
+    var busy: String?
+    var message: String?
+
+    @ObservationIgnored let home: URL
+    @ObservationIgnored let db: Database
+    @ObservationIgnored private(set) var cloud: Cloud!
+
+    private init() {
+        // LEAFMARK_HOME lets tests use a library of their own.
+        home = ProcessInfo.processInfo.environment["LEAFMARK_HOME"].map { URL(filePath: $0) } ?? URL.applicationSupportDirectory.appending(path: "Leafmark")
+        do {
+            for d in ["covers", "cache"] { try FileManager.default.createDirectory(at: home.appending(path: d), withIntermediateDirectories: true) }
+            db = try Database(home.appending(path: "library.db").path)
+        } catch { fatalError("The library folder cannot be used: \(error.localizedDescription)") }
+        cloud = Cloud(db, folder: home) { s in Task { @MainActor in Library.shared.cloudStatus = s } }
+        refresh()
+    }
+
+    func refresh() { books = db.books(); shelves = db.shelves(); links = db.shelfLinks(); version += 1 }
+    func edit(_ f: (Database) throws -> Void) { do { try f(db) } catch { message = error.localizedDescription }; refresh() }
+    func cover(_ b: Book) -> URL { home.appending(path: "covers/\(b.id).jpg") }
+
+    @ObservationIgnored private var wait: Task<Void, Never>?
+    /// Sync now, or shortly after the last of several quick changes.
+    func sync(after seconds: Double = 0) {
+        wait?.cancel()
+        wait = Task {
+            if seconds > 0 { try? await Task.sleep(for: .seconds(seconds)) }
+            guard !Task.isCancelled else { return }
+            let work = Task { await self.cloud.sync() } // finishes even if a newer request replaces this one
+            if await work.value { self.refresh(); NotificationCenter.default.post(name: .synced, object: nil) }
+        }
+    }
+
+    // ---- adding books ----
+
+    @discardableResult func add(_ urls: [URL], quiet: Bool = false) async -> [Int64] {
+        var files: [URL] = [], failed: [String] = [], ids: [Int64] = []
+        for u in urls {
+            var dir: ObjCBool = false
+            FileManager.default.fileExists(atPath: u.path, isDirectory: &dir)
+            if !dir.boolValue { files.append(u); continue }
+            files += await Task.detached { Self.contents(u) }.value
+        }
+        for (n, f) in files.enumerated() {
+            if files.count > 1 { busy = "Adding \(n + 1) of \(files.count)" }
+            let db = db, home = home
+            do { ids.append(try await Task.detached { try Self.add(f, db, home) }.value) } catch { failed.append("\(f.lastPathComponent): \(error.localizedDescription)") }
+            if n % 10 == 9 { refresh() }
+        }
+        busy = nil
+        refresh()
+        if !failed.isEmpty && !quiet { message = failed.prefix(5).joined(separator: "\n") + (failed.count > 5 ? "\nand \(failed.count - 5) more" : "") }
+        if !ids.isEmpty { sync(after: 2) }
+        return ids
+    }
+    func rescan() async { let f = Settings.shared.folderList; if !f.isEmpty { await add(f.map { URL(filePath: $0) }, quiet: true) } }
+
+    private nonisolated static func contents(_ u: URL) -> [URL] {
+        let e = FileManager.default.enumerator(at: u, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles, .skipsPackageDescendants])
+        return (e?.allObjects as? [URL] ?? []).filter { scanned.contains($0.pathExtension.lowercased()) || $0.lastPathComponent.lowercased().hasSuffix(".fb2.zip") }
+    }
+    private nonisolated static func add(_ f: URL, _ db: Database, _ home: URL) throws -> Int64 {
+        if let b = db.book(path: f.path) { return b.id }
+        let hash: String = try Engine.call(["op": "fingerprint", "path": f.path])
+        // The same book somewhere else: follow it if the old file is gone, otherwise keep one entry.
+        if let b = db.books(hash: hash).first { if !FileManager.default.fileExists(atPath: b.path) { try db.set(b.id, ["path": f.path]) }; return b.id }
+        let tmp = home.appending(path: "covers/tmp-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let m: Meta = try Engine.call(["op": "probe", "path": f.path, "cover": tmp.path])
+        let id = try db.insert(path: f.path, hash: hash, meta: m)
+        var img = m.cover == true ? NSImage(contentsOf: tmp) : nil
+        if m.format == "pdf", let p = PDFDocument(url: f)?.page(at: 0) { img = p.thumbnail(of: CGSize(width: 400, height: 600), for: .cropBox) }
+        if m.format == "djvu", let c = try? DjvuFile(f.path).image(0, width: 400) { img = NSImage(cgImage: c, size: .zero) }
+        if let img, let c = img.cgImage(forProposedRect: nil, context: nil, hints: nil), c.width > 0 {
+            let w = min(400, c.width), h = max(1, c.height * w / c.width)
+            if let x = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) {
+                x.interpolationQuality = .high
+                x.setFillColor(.white); x.fill(CGRect(x: 0, y: 0, width: w, height: h)); x.draw(c, in: CGRect(x: 0, y: 0, width: w, height: h))
+                if let o = x.makeImage(), let d = NSBitmapImageRep(cgImage: o).representation(using: .jpeg, properties: [.compressionFactor: 0.85]) { try? d.write(to: home.appending(path: "covers/\(id).jpg")); try db.set(id, ["cover": true]) }
+            }
+        }
+        return id
+    }
+
+    /// Takes the book off this Mac's list. The file stays where it is.
+    func remove(_ b: Book) { edit { try $0.remove(b.id) }; try? FileManager.default.removeItem(at: cover(b)); try? FileManager.default.removeItem(at: home.appending(path: "cache/\(b.id)")) }
+
+    // ---- opening ----
+
+    private nonisolated static let cacheVersion = 2
+    /// Unpacked form of a reflowable book or comic, converted on first use.
+    func open(_ b: Book) async throws -> (URL, Content) {
+        let dir = home.appending(path: "cache/\(b.id)"), stamp = dir.appending(path: "v\(Self.cacheVersion)")
+        return try await Task.detached {
+            if FileManager.default.fileExists(atPath: stamp.path), let c = try? JSONDecoder().decode(Content.self, from: Data(contentsOf: dir.appending(path: "book.json"))) { return (dir, c) }
+            try? FileManager.default.removeItem(at: dir)
+            do { let c: Content = try Engine.call(["op": "convert", "path": b.path, "dir": dir.path]); try Data().write(to: stamp); return (dir, c) } catch { try? FileManager.default.removeItem(at: dir); throw error }
+        }.value
+    }
+
+    func savePosition(_ id: Int64, _ chapter: Int, _ offset: Int, _ progress: Double, moved: Bool) {
+        guard let b = db.book(id) else { return }
+        let status = progress >= 0.995 || b.status == Status.done ? Status.done : Status.reading
+        // Only real reading counts as moving; see Library.kt.
+        if moved && (b.chapter != chapter || b.offset != offset || b.progress != progress) { try? db.set(id, ["chapter": chapter, "pos": offset, "progress": progress, "opened": nowMs(), "moved": nowMs(), "status": status]); sync(after: 10) }
+        else { try? db.set(id, ["opened": nowMs(), "status": status]) }
+        if let i = books.firstIndex(where: { $0.id == id }), let n = db.book(id) { books[i] = n }
+    }
+
+    func exportQuotes(_ marks: [Mark]) -> String {
+        Dictionary(grouping: marks, by: \.book).compactMap { id, m in db.book(id).map { ($0, m) } }.sorted { $0.0.title < $1.0.title }.map { b, m in
+            "# \(b.title)\n" + (b.author.isEmpty ? "" : "\(b.author)\n") + "\n" + m.sorted { ($0.chapter, $0.start) < ($1.chapter, $1.start) }.map { "> " + $0.text.replacingOccurrences(of: "\n", with: "\n> ") + "\n" + ($0.note.isEmpty ? "" : "\n\($0.note)\n") }.joined(separator: "\n")
+        }.joined(separator: "\n")
+    }
+}
+extension Notification.Name { static let synced = Notification.Name("leafmark.synced") }
+
+struct PageTheme { let id: String, name: String, bg: UInt32, fg: UInt32, accent: UInt32, dark: Bool }
+let pageThemes = [
+    PageTheme(id: "day", name: "Day", bg: 0xFDFDFB, fg: 0x1B1F1E, accent: 0x0F766E, dark: false), PageTheme(id: "paper", name: "Paper", bg: 0xF6EFDF, fg: 0x33291B, accent: 0xA3561B, dark: false),
+    PageTheme(id: "sage", name: "Sage", bg: 0xDDE8DB, fg: 0x21302A, accent: 0x1F6B52, dark: false), PageTheme(id: "dusk", name: "Dusk", bg: 0x2B3238, fg: 0xC9D1D3, accent: 0xF2A541, dark: true),
+    PageTheme(id: "night", name: "Night", bg: 0x14191B, fg: 0xA9B4B3, accent: 0x5FBFAE, dark: true), PageTheme(id: "black", name: "Black", bg: 0x000000, fg: 0x9A9A9A, accent: 0xD98E3A, dark: true),
+]
+@MainActor func currentTheme() -> PageTheme {
+    let s = Settings.shared, night = NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+    let t = pageThemes.first { $0.id == s.theme } ?? pageThemes[0]
+    return s.followNight && night && !t.dark ? pageThemes[4] : t
+}
+extension Color { init(hex: UInt32) { self.init(red: Double(hex >> 16 & 255) / 255, green: Double(hex >> 8 & 255) / 255, blue: Double(hex & 255) / 255) } }
+extension NSColor { convenience init(hex: UInt32) { self.init(srgbRed: CGFloat(hex >> 16 & 255) / 255, green: CGFloat(hex >> 8 & 255) / 255, blue: CGFloat(hex & 255) / 255, alpha: 1) } }
+let markColors: [UInt32] = [0xF5CF5A, 0x7ECB8F, 0x7DB7EE, 0xF0958F, 0x8A9A98]
