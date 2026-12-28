@@ -85,7 +85,7 @@ struct Sentence { let start: Int, text: String }
 /// Reads aloud with the system voices and keeps the page on the spoken word.
 @MainActor @Observable final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
     private(set) var active = false
-    private(set) var playing = false
+    private(set) var playing = false { didSet { if playing != oldValue { stayAwake(playing) } } }
     private(set) var stopAt: Date?
     private(set) var sleepMinutes = 0
     @ObservationIgnored private weak var reader: Reader?
@@ -93,7 +93,14 @@ struct Sentence { let start: Int, text: String }
     @ObservationIgnored private var list: [Sentence] = []
     @ObservationIgnored private var at = 0
     @ObservationIgnored private var current: AVSpeechUtterance?
+    @ObservationIgnored private var awake: NSObjectProtocol?
     init(_ r: Reader) { reader = r; super.init(); synth.delegate = self }
+
+    /// The display and the Mac do not idle to sleep while a book is being read aloud.
+    private func stayAwake(_ on: Bool) {
+        if let a = awake { ProcessInfo.processInfo.endActivity(a); awake = nil }
+        if on { awake = ProcessInfo.processInfo.beginActivity(options: [.idleDisplaySleepDisabled, .idleSystemSleepDisabled], reason: "Reading aloud") }
+    }
 
     func sleepIn(_ m: Int) { sleepMinutes = m; stopAt = m == 0 ? nil : Date().addingTimeInterval(Double(m) * 60) }
     func start() { Task { await load(from: reader?.offset ?? 0) } }

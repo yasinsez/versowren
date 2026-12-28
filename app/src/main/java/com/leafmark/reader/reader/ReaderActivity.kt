@@ -165,7 +165,9 @@ class ReaderActivity : ComponentActivity() {
                 if (bars) show(WindowInsetsCompat.Type.systemBars()) else hide(WindowInsetsCompat.Type.systemBars())
             }
         }
-        LaunchedEffect(prefs.keepOn) { if (prefs.keepOn) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+        // Listening keeps the screen on whatever the setting says; pausing or the sleep timer lets it turn off again.
+        val awake = prefs.keepOn || Speaker.playing
+        LaunchedEffect(awake) { if (awake) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
         LaunchedEffect(prefs.brightness) { window.attributes = window.attributes.apply { screenBrightness = prefs.brightness } }
         LaunchedEffect(prefs.orientation) { requestedOrientation = when (prefs.orientation) { "portrait" -> ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT; "landscape" -> ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE; else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED } }
         Box(Modifier.fillMaxSize().background(Color(t.bg))) {
