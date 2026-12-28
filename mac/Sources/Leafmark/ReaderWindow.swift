@@ -45,7 +45,7 @@ struct ReaderWindow: View {
         guard reader == nil else { return }
         do {
             guard let b = Library.shared.db.book(id) else { throw Failure("This book is no longer in the library.") }
-            guard FileManager.default.isReadableFile(atPath: b.path) else { throw Failure("The file is missing or cannot be read:\n\(b.path)") }
+            guard Library.shared.canOpen(b) else { throw Failure("Its file is missing or cannot be read. Add the same file again to continue where you stopped:\n\(b.path)") }
             let r: Reader
             if b.isPaged { r = try await PagesReader.open(b, password: pass) } else { let (d, c) = try await Library.shared.open(b); r = WebReader(b, dir: d, content: c) }
             #if SELFTEST

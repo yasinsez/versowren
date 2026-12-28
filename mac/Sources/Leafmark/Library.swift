@@ -51,7 +51,7 @@ final class Settings: ObservableObject {
         // LEAFMARK_HOME lets tests use a library of their own.
         home = ProcessInfo.processInfo.environment["LEAFMARK_HOME"].map { URL(filePath: $0) } ?? URL.applicationSupportDirectory.appending(path: "Leafmark")
         do {
-            for d in ["covers", "cache"] { try FileManager.default.createDirectory(at: home.appending(path: d), withIntermediateDirectories: true) }
+            for d in ["books", "covers", "cache"] { try FileManager.default.createDirectory(at: home.appending(path: d), withIntermediateDirectories: true) }
             db = try Database(home.appending(path: "library.db").path)
         } catch { fatalError("The library folder cannot be used: \(error.localizedDescription)") }
         cloud = Cloud(db, folder: home) { s in Task { @MainActor in Library.shared.cloudStatus = s } }
@@ -96,21 +96,56 @@ final class Settings: ObservableObject {
         if !ids.isEmpty { sync(after: 2) }
         return ids
     }
-    func rescan() async { let f = Settings.shared.folderList; if !f.isEmpty { await add(f.map { URL(filePath: $0) }, quiet: true) } }
+    func rescan() async { await keepAll(); let f = Settings.shared.folderList; if !f.isEmpty { await add(f.map { URL(filePath: $0) }, quiet: true) } }
+
+    /// Copies in books that older versions left where they were. Those on a disk that is not connected wait for another start.
+    private func keepAll() async {
+        let db = db, home = home, old = books.filter { !Self.isKept($0, home) }
+        guard !old.isEmpty else { return }
+        await Task.detached {
+            for b in old where FileManager.default.isReadableFile(atPath: b.path) {
+                let f = URL(filePath: b.path), s = Self.stat(f)
+                do { try db.set(b.id, ["path": Self.keep(f, b.hash, home)]); try db.setSource(f.path, s.size, s.modified, b.id) } catch { NSLog("Could not keep a copy of book \(b.id): \(error.localizedDescription)") }
+            }
+        }.value
+        refresh()
+    }
+    private nonisolated static func isKept(_ b: Book, _ home: URL) -> Bool { b.path.hasPrefix(home.appending(path: "books").path + "/") }
+    private nonisolated static func stat(_ f: URL) -> (size: Int64, modified: Int64) {
+        let a = try? FileManager.default.attributesOfItem(atPath: f.resolvingSymlinksInPath().path)
+        return ((a?[.size] as? NSNumber)?.int64Value ?? -1, Int64(((a?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0) * 1000))
+    }
+    /// Copies a file into the library, so the book survives when the original is moved or deleted.
+    private nonisolated static func keep(_ f: URL, _ hash: String, _ home: URL) throws -> String {
+        let m = FileManager.default, dir = home.appending(path: "books/\(hash)"), dest = dir.appending(path: f.lastPathComponent)
+        if m.fileExists(atPath: dest.path) { return dest.path }
+        try m.createDirectory(at: dir, withIntermediateDirectories: true)
+        let tmp = dir.appending(path: ".incoming-\(UUID().uuidString)")
+        defer { try? m.removeItem(at: tmp) }
+        try m.copyItem(at: f.resolvingSymlinksInPath(), to: tmp)
+        try m.moveItem(at: tmp, to: dest)
+        return dest.path
+    }
 
     private nonisolated static func contents(_ u: URL) -> [URL] {
         let e = FileManager.default.enumerator(at: u, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles, .skipsPackageDescendants])
         return (e?.allObjects as? [URL] ?? []).filter { scanned.contains($0.pathExtension.lowercased()) || $0.lastPathComponent.lowercased().hasSuffix(".fb2.zip") }
     }
     private nonisolated static func add(_ f: URL, _ db: Database, _ home: URL) throws -> Int64 {
-        if let b = db.book(path: f.path) { return b.id }
+        let s = stat(f)
+        if let id = db.source(f.path, s.size, s.modified), let b = db.book(id), FileManager.default.fileExists(atPath: b.path) { return id }
         let hash: String = try Engine.call(["op": "fingerprint", "path": f.path])
-        // The same book somewhere else: follow it if the old file is gone, otherwise keep one entry.
-        if let b = db.books(hash: hash).first { if !FileManager.default.fileExists(atPath: b.path) { try db.set(b.id, ["path": f.path]) }; return b.id }
+        // The same book again: keep one entry, and restore its file if that was lost.
+        if let b = db.books(hash: hash).first {
+            if !isKept(b, home) || !FileManager.default.fileExists(atPath: b.path) { try db.set(b.id, ["path": keep(f, hash, home)]) }
+            try db.setSource(f.path, s.size, s.modified, b.id)
+            return b.id
+        }
         let tmp = home.appending(path: "covers/tmp-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tmp) }
         let m: Meta = try Engine.call(["op": "probe", "path": f.path, "cover": tmp.path])
-        let id = try db.insert(path: f.path, hash: hash, meta: m)
+        let id = try db.insert(path: keep(f, hash, home), hash: hash, meta: m)
+        try db.setSource(f.path, s.size, s.modified, id)
         var img = m.cover == true ? NSImage(contentsOf: tmp) : nil
         if m.format == "pdf", let p = PDFDocument(url: f)?.page(at: 0) { img = p.thumbnail(of: CGSize(width: 400, height: 600), for: .cropBox) }
         if m.format == "djvu", let c = try? DjvuFile(f.path).image(0, width: 400) { img = NSImage(cgImage: c, size: .zero) }
@@ -125,12 +160,22 @@ final class Settings: ObservableObject {
         return id
     }
 
-    /// Takes the book off this Mac's list. The file stays where it is.
-    func remove(_ b: Book) { edit { try $0.remove(b.id) }; try? FileManager.default.removeItem(at: cover(b)); try? FileManager.default.removeItem(at: home.appending(path: "cache/\(b.id)")) }
+    /// Takes the book off this Mac's list. The library's copy goes to the Trash, as it may be the last one; the original is not touched.
+    func remove(_ b: Book) {
+        edit { try $0.remove(b.id) }
+        guard db.book(b.id) == nil else { return }
+        let f = URL(filePath: b.path)
+        if Self.isKept(b, home), FileManager.default.fileExists(atPath: f.path) {
+            do { try FileManager.default.trashItem(at: f, resultingItemURL: nil); try? FileManager.default.removeItem(at: f.deletingLastPathComponent()) } catch { message = error.localizedDescription }
+        }
+        try? FileManager.default.removeItem(at: cover(b)); try? FileManager.default.removeItem(at: home.appending(path: "cache/\(b.id)"))
+    }
 
     // ---- opening ----
 
     private nonisolated static let cacheVersion = 2
+    /// A book that was unpacked before can be read even if its file is lost.
+    func canOpen(_ b: Book) -> Bool { FileManager.default.isReadableFile(atPath: b.path) || FileManager.default.fileExists(atPath: home.appending(path: "cache/\(b.id)/v\(Self.cacheVersion)").path) }
     /// Unpacked form of a reflowable book or comic, converted on first use.
     func open(_ b: Book) async throws -> (URL, Content) {
         let dir = home.appending(path: "cache/\(b.id)"), stamp = dir.appending(path: "v\(Self.cacheVersion)")

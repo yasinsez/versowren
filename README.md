@@ -8,6 +8,8 @@ A book reader for Android 8 and newer and for macOS 15 and newer. No ads or acco
 
 **Library:** collections, favourites, ratings, quotes. Android also has a device scan, reading activity, OPDS catalogs, custom fonts, backup, folder sync and a home-screen widget.
 
+The Mac app copies each book you add into `~/Library/Application Support/Leafmark/books`, so you can move or delete the original. Removing a book from the library puts that copy in the Trash.
+
 **Sync:** reading position, highlights, notes, collections, favourites, ratings and reviews move between devices through a small server that you run yourself. They are encrypted on the device first. Book files and reading time are not synced. See [sync/README.md](sync/README.md).
 
 ## Privacy

@@ -32,6 +32,8 @@ final class Database {
             progress REAL NOT NULL DEFAULT 0, status INTEGER NOT NULL DEFAULT 0, favorite INTEGER NOT NULL DEFAULT 0, rating INTEGER NOT NULL DEFAULT 0, review TEXT NOT NULL DEFAULT '')
             """,
             "CREATE INDEX IF NOT EXISTS books_hash ON books(hash)",
+            // Files already copied into the library, so a folder can be looked through again without reading every book.
+            "CREATE TABLE IF NOT EXISTS sources(path TEXT PRIMARY KEY, size INTEGER NOT NULL, modified INTEGER NOT NULL, book INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE)",
             "CREATE TABLE IF NOT EXISTS shelves(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL)",
             "CREATE TABLE IF NOT EXISTS shelf_books(shelf INTEGER NOT NULL REFERENCES shelves(id) ON DELETE CASCADE, book INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE, PRIMARY KEY(shelf, book))",
             """
@@ -91,7 +93,8 @@ final class Database {
     }
     func books() -> [Book] { query("SELECT \(Self.bookColumns) FROM books", map: book) }
     func book(_ id: Int64) -> Book? { query("SELECT \(Self.bookColumns) FROM books WHERE id=?", id, map: book).first }
-    func book(path: String) -> Book? { query("SELECT \(Self.bookColumns) FROM books WHERE path=?", path, map: book).first }
+    func source(_ path: String, _ size: Int64, _ modified: Int64) -> Int64? { query("SELECT book FROM sources WHERE path=? AND size=? AND modified=?", path, size, modified) { $0.long(0) }.first }
+    func setSource(_ path: String, _ size: Int64, _ modified: Int64, _ book: Int64) throws { try run("INSERT OR REPLACE INTO sources(path,size,modified,book) VALUES(?,?,?,?)", path, size, modified, book) }
     func books(hash: String) -> [Book] { hash.isEmpty ? [] : query("SELECT \(Self.bookColumns) FROM books WHERE hash=?", hash, map: book) }
     func insert(path: String, hash: String, meta m: Meta) throws -> Int64 {
         lock.lock(); defer { lock.unlock() }

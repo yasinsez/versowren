@@ -23,6 +23,9 @@ import WebKit
             try? NSBitmapImageRep(cgImage: i).representation(using: .png, properties: [:])?.write(to: URL(filePath: a)); return "\(i.width)x\(i.height) \(w.title)"
         case "add": return "\(await lib.add(a.split(separator: "|").map { URL(filePath: String($0)) })) \(lib.message ?? "")"
         case "books": return lib.db.books().map { "\($0.id) \($0.format) \($0.title) ch\($0.chapter) o\($0.offset) \(String(format: "%.3f", $0.progress)) fav\($0.favorite) st\($0.status) \(lib.links[$0.id]?.count ?? 0)" }.joined(separator: "\n")
+        case "paths": return lib.db.books().map { "\($0.id) \($0.path) \(lib.canOpen($0))" }.joined(separator: "\n")
+        case "unpack": guard let b = lib.db.book(Int64(a) ?? 0) else { return "no book" }; do { _ = try await lib.open(b); return "ok" } catch { return error.localizedDescription }
+        case "remove": if let b = lib.db.book(Int64(a) ?? 0) { lib.remove(b) }; return lib.message ?? "ok"
         case "marks": return lib.db.everyMark().map { "\($0.uid.prefix(8)) b\($0.book) k\($0.kind) ch\($0.chapter) \($0.start)-\($0.end) \($0.text.prefix(40)) | \($0.note) del\($0.deleted)" }.joined(separator: "\n")
         case "state": guard let r else { return "no reader" }; return "\(r.book.title) ch\(r.chapter) o\(r.offset) \(String(format: "%.3f", r.progress)) [\(r.footer)] [\(r.place)] moved\(r.hasMoved) picked=\(r.picked?.text ?? "-") marks\(r.marks.count) toast=\(r.toast ?? "-") note=\(r.note?.text.prefix(60) ?? "-") speak=\(r.speaker.active)/\(r.speaker.playing)"
         case "js": guard let w = r?.view as? WKWebView else { return "not a web page" }; do { return "\(try await w.evaluateJavaScript(a, in: nil, contentWorld: .world(name: "leafmark")) ?? "nil")" } catch { return "\((error as NSError).userInfo)" }
