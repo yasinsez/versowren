@@ -3,10 +3,18 @@ use lopdf::{Dictionary, Document, Object, ObjectId};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+/// PDFDocEncoding: Latin-1 apart from these.
+fn pdf_doc(b: &[u8]) -> String {
+    const HIGH: &str = "•†‡…—–ƒ⁄‹›−‰„“”‘’‚™ﬁﬂŁŒŠŸŽıłœšž\u{fffd}€";
+    b.iter().map(|&c| if (0x80..=0xa0).contains(&c) { HIGH.chars().nth(c as usize - 0x80).unwrap_or('\u{fffd}') } else { c as char }).collect()
+}
+
 fn text(o: &Object) -> Option<String> {
     let b = o.as_str().ok()?;
     Some(if b.starts_with(&[0xfe, 0xff]) { encoding_rs::UTF_16BE.decode(&b[2..]).0.into_owned() }
         else if b.starts_with(&[0xff, 0xfe]) { encoding_rs::UTF_16LE.decode(&b[2..]).0.into_owned() }
+        // Mostly high bytes means some other alphabet, written by a program that ignored the standard.
+        else if std::str::from_utf8(b).is_err() && b.iter().filter(|c| !c.is_ascii()).count() * 3 < b.len() { pdf_doc(b) }
         else { decode_text(b) })
 }
 

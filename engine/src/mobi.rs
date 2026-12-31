@@ -344,7 +344,7 @@ pub fn convert(path: &Path, dir: &Path) -> Res<Book> {
 fn mobi6(p: &Pdb, h: &Head, res: HashMap<usize, String>, mut out: Out) -> Res<Book> {
     let raw = raw_text(p, h)?;
     if !h.utf8 && !raw.windows(5).take(4000).any(|w| w.eq_ignore_ascii_case(b"<html")) && !raw.windows(2).any(|w| w == b"<p") {
-        crate::text::plain(&mut out, &decode_text(&raw))?;
+        crate::text::plain(&mut out, &decode_text(&raw), true)?;
         return out.finish("html");
     }
     // Links are byte offsets into the raw markup, so gather targets before decoding.

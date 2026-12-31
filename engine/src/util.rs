@@ -62,6 +62,13 @@ pub fn decode_text(b: &[u8]) -> String {
     if let Ok(s) = std::str::from_utf8(b) {
         return s.to_string();
     }
+    // A few damaged bytes in what is otherwise UTF-8. Older encodings hardly ever form valid sequences.
+    let (mut good, mut bad) = (0, 0);
+    for c in b.utf8_chunks() {
+        good += c.valid().chars().filter(|c| !c.is_ascii()).count();
+        bad += usize::from(!c.invalid().is_empty());
+    }
+    if good > bad * 10 { return String::from_utf8_lossy(b).into_owned() }
     if let Some(e) = declared_encoding(b) {
         if e != encoding_rs::UTF_8 && e != encoding_rs::UTF_16LE && e != encoding_rs::UTF_16BE {
             return e.decode(b).0.into_owned();
@@ -80,6 +87,7 @@ pub fn pct_decode(s: &str) -> String {
         if b[i] == b'%' {
             if let Some(v) = b
                 .get(i + 1..i + 3)
+                .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
                 .and_then(|h| std::str::from_utf8(h).ok())
                 .and_then(|h| u8::from_str_radix(h, 16).ok())
             {
@@ -150,16 +158,26 @@ pub fn tag_name(tag: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Whether the '<' at `i` begins markup. Before anything else, such as a space or a digit, it is text.
+fn is_markup(b: &[u8], i: usize) -> bool {
+    b.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, b'/' | b'!' | b'?'))
+}
+
 /// Make XHTML safe to serve as text/html: expand self-closing non-void tags, drop scripts and the XML prolog.
 pub fn fix_xhtml(s: &str) -> String {
     let b = s.as_bytes();
     let mut o = String::with_capacity(s.len() + 64);
-    let (mut i, mut foreign) = (0, 0i32);
+    let (mut i, mut foreign, mut style) = (0, 0i32, false);
     while i < b.len() {
         if b[i] != b'<' {
             let n = s[i..].find('<').map(|p| i + p).unwrap_or(b.len());
             o.push_str(&s[i..n]);
             i = n;
+            continue;
+        }
+        if !is_markup(b, i) {
+            o.push_str(if style { "<" } else { "&lt;" });
+            i += 1;
             continue;
         }
         let rest = &s[i..];
@@ -169,7 +187,9 @@ pub fn fix_xhtml(s: &str) -> String {
         }
         if rest.starts_with("<![CDATA[") {
             let e = rest.find("]]>").map(|p| i + p).unwrap_or(b.len());
-            o.push_str(&s[i + 9..e.max(i + 9).min(b.len())]);
+            let t = &s[i + 9..e.max(i + 9).min(b.len())];
+            // Text, except in a stylesheet, where it only must not close the element.
+            o.push_str(&if style { t.replace("</", "") } else { esc(t) });
             i = (e + 3).min(b.len());
             continue;
         }
@@ -191,6 +211,7 @@ pub fn fix_xhtml(s: &str) -> String {
             }
             continue;
         }
+        if name == "style" { style = !closing && !selfc }
         if name == "svg" || name == "math" {
             if closing { foreign -= 1 } else if !selfc { foreign += 1 }
         }
@@ -245,6 +266,10 @@ fn entity(name: &str) -> Option<&'static str> {
         "Ouml" => "Ö", "Uuml" => "Ü", "Ccedil" => "Ç", "Agrave" => "À", "Aring" => "Å", "Oslash" => "Ø",
         "ensp" => "\u{2002}", "emsp" => "\u{2003}", "thinsp" => "\u{2009}", "zwnj" => "\u{200c}", "zwj" => "\u{200d}",
         "frac12" => "½", "frac14" => "¼", "frac34" => "¾", "iexcl" => "¡", "iquest" => "¿", "oelig" => "œ", "OElig" => "Œ",
+        "Aacute" => "Á", "Acirc" => "Â", "Atilde" => "Ã", "AElig" => "Æ", "Egrave" => "È", "Ecirc" => "Ê", "Euml" => "Ë",
+        "Igrave" => "Ì", "Iacute" => "Í", "Icirc" => "Î", "Iuml" => "Ï", "Ntilde" => "Ñ", "Ograve" => "Ò", "Oacute" => "Ó",
+        "Ocirc" => "Ô", "Otilde" => "Õ", "Ugrave" => "Ù", "Uacute" => "Ú", "Ucirc" => "Û", "Yacute" => "Ý", "yacute" => "ý",
+        "yuml" => "ÿ", "Yuml" => "Ÿ", "ETH" => "Ð", "eth" => "ð", "THORN" => "Þ", "thorn" => "þ", "Scaron" => "Š", "scaron" => "š",
         _ => return None,
     })
 }
@@ -263,7 +288,9 @@ fn sub_entities(s: &str, xml: bool) -> String {
             let n = &rest[1..e];
             if let Some(num) = n.strip_prefix('#') {
                 let v = if let Some(h) = num.strip_prefix(['x', 'X']) { u32::from_str_radix(h, 16).ok()? } else { num.parse().ok()? };
-                let c = char::from_u32(v).filter(|c| *c as u32 >= 32 || *c == '\n' || *c == '\t').unwrap_or(' ');
+                // As in HTML, 128-159 mean Windows-1252 characters.
+                let c = if (128..160).contains(&v) { encoding_rs::WINDOWS_1252.decode_without_bom_handling(&[v as u8]).0.chars().next() } else { char::from_u32(v) };
+                let c = c.filter(|c| *c as u32 >= 32 || *c == '\n' || *c == '\t').unwrap_or(' ');
                 return Some(if xml { esc(&c.to_string()) } else { c.to_string() });
             }
             match n {
@@ -302,7 +329,8 @@ pub fn clean_xml(b: &[u8]) -> String {
         let r = &s[i..];
         let gt = r.find('>').unwrap_or(0);
         let end = match r.find('[') {
-            Some(br) if br < gt => r.find("]>").map(|p| p + 2),
+            // The internal subset ends with "]", optional space and ">".
+            Some(br) if br < gt => r.match_indices(']').find_map(|(p, _)| r[p + 1..].trim_start().starts_with('>').then(|| p + 2 + r[p + 1..].find('>').unwrap_or(0))),
             _ => Some(gt + 1),
         };
         if let Some(e) = end {
@@ -315,10 +343,19 @@ pub fn clean_xml(b: &[u8]) -> String {
         }
     }
     let s: String = s.chars().filter(|&c| c as u32 >= 32 || c == '\n' || c == '\t' || c == '\r').collect();
-    sub_entities(s.trim_start(), true)
+    let mut rest = s.trim_start();
+    let mut o = String::with_capacity(rest.len());
+    // Nothing is an entity inside CDATA.
+    while let Some(i) = rest.find("<![CDATA[") {
+        let e = rest[i..].find("]]>").map(|p| i + p + 3).unwrap_or(rest.len());
+        o.push_str(&sub_entities(&rest[..i], true));
+        o.push_str(&rest[i..e]);
+        rest = &rest[e..];
+    }
+    o + &sub_entities(rest, true)
 }
 
-const BLOCK: &[&str] = &["p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "section", "article", "td", "th", "dt", "dd", "hr", "pre", "figure", "table", "ul", "ol", "body"];
+const BLOCK: &[&str] = &["p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "section", "article", "td", "th", "dt", "dd", "hr", "pre", "figure", "table", "ul", "ol", "body", "figcaption", "header", "footer", "main", "aside", "nav", "address", "caption", "dl", "center", "form", "fieldset", "details", "summary"];
 
 /// Visible text of an HTML document, block elements separated by newlines.
 pub fn strip_tags(s: &str) -> String {
@@ -330,6 +367,11 @@ pub fn strip_tags(s: &str) -> String {
             let n = s[i..].find('<').map(|p| i + p).unwrap_or(b.len());
             o.push_str(&s[i..n]);
             i = n;
+            continue;
+        }
+        if !is_markup(b, i) {
+            o.push('<');
+            i += 1;
             continue;
         }
         if s[i..].starts_with("<!--") {
@@ -352,6 +394,11 @@ pub fn strip_tags(s: &str) -> String {
 
 pub fn squash(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A series number. "nan" and "inf" parse as floats but cannot be stored as JSON.
+pub fn series_number(s: &str) -> f32 {
+    s.trim().parse().ok().filter(|n: &f32| n.is_finite()).unwrap_or(0.0)
 }
 
 /// Natural ordering so that "page10" sorts after "page9".

@@ -14,7 +14,7 @@ fn info(b: &[u8]) -> Meta {
     if let Ok(d) = roxmltree::Document::parse(&x) {
         for n in d.descendants().filter(|n| n.is_element()) {
             let t = || crate::epub::text_of(n);
-            match n.tag_name().name() { "Title" => m.title = t(), "Writer" => m.author = t(), "Series" => m.series = t(), "Number" => m.series_index = t().parse().unwrap_or(0.0), "Year" => m.year = t(), "Summary" => m.description = t(), "Publisher" => m.publisher = t(), "LanguageISO" => m.language = t(), _ => {} }
+            match n.tag_name().name() { "Title" => m.title = t(), "Writer" => m.author = t(), "Series" => m.series = t(), "Number" => m.series_index = series_number(&t()), "Year" => m.year = t(), "Summary" => m.description = t(), "Publisher" => m.publisher = t(), "LanguageISO" => m.language = t(), _ => {} }
         }
     }
     m
@@ -31,13 +31,25 @@ pub fn probe(p: &Path) -> Res<(Meta, Option<Vec<u8>>)> {
         names.sort_by(|a, b| natural_cmp(a, b));
         let mut c = None;
         if let Some(first) = names.first() { rar_each(p, Some(first), &mut |n, b| { if n == first { c = Some(b) } Ok(()) })?; }
+        c = c.filter(|b| image_ext(b).is_some());
+        if c.is_none() {
+            // The first file is damaged or not a picture, so look for the first real one.
+            let mut best: Option<(String, Vec<u8>)> = None;
+            rar_each(p, None, &mut |n, b| {
+                if is_img(n) && image_ext(&b).is_some() && best.as_ref().is_none_or(|x| natural_cmp(n, &x.0).is_lt()) { best = Some((n.into(), b)) }
+                Ok(())
+            })?;
+            c = best.map(|x| x.1);
+        }
         return Ok((Meta { format: "cbr".into(), ..Default::default() }, c));
     }
     let mut z = Zip::open(p)?;
     let mut m = z.get("ComicInfo.xml").map(|b| info(&b)).unwrap_or_default();
     m.format = "cbz".into();
-    let first = z.names().into_iter().filter(|n| is_img(n)).min_by(|a, b| natural_cmp(a, b)).ok_or("no pictures in archive")?;
-    Ok((m, z.get(&first)))
+    let mut names: Vec<String> = z.names().into_iter().filter(|n| is_img(n)).collect();
+    if names.is_empty() { return Err("no pictures in archive".into()) }
+    names.sort_by(|a, b| natural_cmp(a, b));
+    Ok((m, names.iter().find_map(|n| z.get(n).filter(|b| image_ext(b).is_some()))))
 }
 
 pub fn convert(p: &Path, dir: &Path) -> Res<Book> {

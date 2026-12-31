@@ -30,8 +30,10 @@ async function sync(db, vault, b) {
     || new Set(changes.map(c => c.id)).size !== changes.length) return fail(400, 'Malformed request.');
 
   if (changes.length) {
-    const { n } = await db.prepare('SELECT COUNT(*) AS n FROM records WHERE vault = ?').bind(vault).first();
-    if (n + changes.length > MAX_RECORDS) return fail(413, 'This vault is full.');
+    const { n, fresh } = await db.prepare(`SELECT (SELECT COUNT(*) FROM records WHERE vault = ?1) AS n,
+      (SELECT COUNT(*) FROM json_each(?2) j WHERE NOT EXISTS (SELECT 1 FROM records WHERE vault = ?1 AND id = j.value)) AS fresh`).bind(vault, JSON.stringify(changes.map(c => c.id))).first();
+    // A full vault still takes new versions of what it holds.
+    if (fresh && n + fresh > MAX_RECORDS) return fail(413, 'This vault is full.');
     // A batch is one transaction, so sequence numbers are never shared or skipped over by a reader.
     await db.batch([
       db.prepare(`INSERT INTO records (vault, id, seq, data)

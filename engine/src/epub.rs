@@ -11,6 +11,25 @@ pub fn text_of(n: Node) -> String {
     squash(&n.descendants().filter_map(|d| if d.is_text() { d.text() } else { None }).collect::<String>())
 }
 
+/// Like `text_of`, but the words of separate paragraphs do not run together.
+pub fn paras_of(n: Node) -> String {
+    let mut o = String::new();
+    for d in n.descendants() {
+        if d.is_text() { o.push_str(d.text().unwrap_or("")) }
+        else if ["p", "h", "v", "subtitle", "text-author", "empty-line", "tr", "td", "th", "list-item"].contains(&d.tag_name().name()) { o.push(' ') }
+    }
+    squash(&o)
+}
+
+/// Fonts are often scrambled in books that are otherwise open. Any other encryption is DRM.
+fn has_drm(encryption: &str) -> bool {
+    const FONTS: [&str; 2] = ["http://www.idpf.org/2008/embedding", "http://ns.adobe.com/pdf/enc#RC"];
+    encryption.match_indices('<').any(|(i, _)| {
+        let t = &encryption[i..tag_end(encryption.as_bytes(), i)];
+        !t.starts_with("</") && tag_name(t).rsplit(':').next() == Some("encryptionmethod") && !FONTS.iter().any(|f| t.contains(f))
+    })
+}
+
 fn read_opf(z: &mut Zip) -> Res<Opf> {
     let opf_path = z.get("META-INF/container.xml").and_then(|c| {
         let x = clean_xml(&c);
@@ -26,23 +45,29 @@ fn read_opf(z: &mut Zip) -> Res<Opf> {
     let (mut authors, mut cover_id) = (vec![], None);
     let mut items = HashMap::new();
     let (mut spine, mut ncx_id) = (vec![], None);
+    let mut dated = u8::MAX;
     for n in d.descendants().filter(|n| n.is_element()) {
         match n.tag_name().name() {
             "title" if m.title.is_empty() => m.title = text_of(n),
             "creator" => authors.push(text_of(n)),
             "language" if m.language.is_empty() => m.language = text_of(n),
             "publisher" if m.publisher.is_empty() => m.publisher = text_of(n),
-            "date" if m.year.is_empty() => m.year = text_of(n).chars().take(4).collect(),
+            "date" => {
+                // EPUB 2 names the event; a plain date is the publication.
+                let rank = match n.attributes().find(|a| a.name() == "event").map(|a| a.value()) { Some("publication" | "original-publication") => 0, None => 1, _ => 2 };
+                let y: String = text_of(n).chars().take(4).collect();
+                if rank < dated && !y.is_empty() { dated = rank; m.year = y }
+            }
             "description" if m.description.is_empty() => m.description = strip_tags(&unescape(&text_of(n))).trim().into(),
             "meta" => {
                 let c = n.attribute("content").unwrap_or("");
                 match n.attribute("name").unwrap_or("") {
                     "cover" => cover_id = Some(c.to_string()),
                     "calibre:series" => m.series = c.into(),
-                    "calibre:series_index" => m.series_index = c.parse().unwrap_or(0.0),
+                    "calibre:series_index" => m.series_index = series_number(c),
                     _ => match n.attribute("property").unwrap_or("") {
                         "belongs-to-collection" if m.series.is_empty() => m.series = text_of(n),
-                        "group-position" if m.series_index == 0.0 => m.series_index = text_of(n).parse().unwrap_or(0.0),
+                        "group-position" if m.series_index == 0.0 => m.series_index = series_number(&text_of(n)),
                         _ => {}
                     },
                 }
@@ -114,6 +139,8 @@ fn nav_list(ol: Node, depth: usize, base: &str, out: &mut Vec<Toc>) {
         for c in li.children() {
             match c.tag_name().name() {
                 "a" => push_toc(out, text_of(c), base, c.attribute("href").unwrap_or(""), depth),
+                // A label without a link leads to the first entry below it.
+                "span" => if let Some(h) = li.descendants().filter(|x| x.tag_name().name() == "a").find_map(|x| x.attribute("href")) { push_toc(out, text_of(c), base, h, depth) },
                 "ol" => nav_list(c, depth + 1, base, out),
                 _ => {}
             }
@@ -124,12 +151,7 @@ fn nav_list(ol: Node, depth: usize, base: &str, out: &mut Vec<Toc>) {
 pub fn convert(p: &Path, dir: &Path) -> Res<Book> {
     let mut z = Zip::open(p)?;
     if let Some(e) = z.get("META-INF/encryption.xml") {
-        let t = decode_text(&e);
-        let total = t.matches("EncryptionMethod").count();
-        let fonts = t.matches("http://www.idpf.org/2008/embedding").count() + t.matches("http://ns.adobe.com/pdf/enc#RC").count();
-        if total > 0 && fonts == 0 {
-            return Err("this book is protected by DRM".into());
-        }
+        if has_drm(&decode_text(&e)) { return Err("this book is protected by DRM".into()) }
     }
     let o = read_opf(&mut z)?;
     let mut out = Out::new(dir, "epub")?;

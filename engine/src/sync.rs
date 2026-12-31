@@ -19,6 +19,8 @@ use std::collections::{BTreeMap, BTreeSet};
 const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const PUSH: usize = 200;
 const PUSH_BYTES: usize = 700_000;
+/// MAX_DATA in sync/src/index.js. The server refuses the whole request if one record is longer.
+const MAX_DATA: usize = 100_000;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "k")]
@@ -142,7 +144,9 @@ fn merge_book(b: Option<&BookState>, m: &BookState, t: &BookState) -> BookState 
     fn pick<T: PartialEq + Clone>(b: Option<&T>, m: &T, t: &T, conflict: impl Fn() -> T) -> T {
         if m == t || b == Some(t) { m.clone() } else if b == Some(m) { t.clone() } else { conflict() }
     }
-    let newer = if (m.opened, m.progress) >= (t.opened, t.progress) { m } else { t };
+    // Compare the whole place, so that both devices settle a tie the same way.
+    let place = |x: &BookState| (x.opened, x.progress, x.chapter, x.offset);
+    let newer = if place(m) >= place(t) { m } else { t };
     macro_rules! text { ($f:ident) => { pick(b.map(|x| &x.$f), &m.$f, &t.$f, || if b.is_none() || newer.$f.is_empty() { if t.$f.is_empty() { m.$f.clone() } else { t.$f.clone() } } else { newer.$f.clone() }) } }
     let empty = BTreeSet::new();
     let old = b.map(|x| &x.shelves).unwrap_or(&empty);
@@ -223,6 +227,8 @@ pub fn step(code: &str, state: &str, local: Vec<Record>, response: Option<&str>)
         if it.remote.is_some() { it.base = it.remote.clone() }
         if changes.len() >= PUSH || bytes >= PUSH_BYTES { continue }
         let data = k.seal(&id, &merged)?;
+        // Too long for the server: it stays on this device, and the rest still syncs.
+        if data.len() > MAX_DATA { continue }
         bytes += data.len();
         changes.push(Change { id, base: it.seq, data });
     }

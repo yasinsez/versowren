@@ -38,14 +38,15 @@ pub fn detect(p: &Path) -> Res<&'static str> {
     let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
     let ext = ext_of(&name);
     let by_ext = match ext.as_str() { "md" | "markdown" => "md", "htm" | "html" | "xhtml" => "html", "txt" | "text" | "log" => "txt", "fb2" => "fb2", _ => "" };
-    if head.starts_with(b"%PDF") || head[..head.len().min(1024)].windows(5).any(|w| w == b"%PDF-") { return Ok("pdf") }
+    // Some PDFs have junk before the signature, but a text file may also just mention it.
+    if head.starts_with(b"%PDF") || by_ext.is_empty() && head[..head.len().min(1024)].windows(5).any(|w| w == b"%PDF-") { return Ok("pdf") }
     if head.starts_with(b"AT&TFORM") { return Ok("djvu") }
     if head.starts_with(b"ITSF") { return Ok("chm") }
     if head.starts_with(b"Rar!") { return Ok("cbr") }
     if head.starts_with(b"{\\rtf") { return Ok("rtf") }
     if head.starts_with(&[0xd0, 0xcf, 0x11, 0xe0]) { return Ok("doc") }
     if head.get(60..68) == Some(b"BOOKMOBI") || head.get(60..68) == Some(b"TEXtREAd") { return Ok("mobi") }
-    if head.starts_with(b"PK") {
+    if [&b"PK\x03\x04"[..], b"PK\x05\x06", b"PK\x07\x08"].iter().any(|s| head.starts_with(s)) {
         if name.ends_with(".fb2.zip") || ext == "fbz" { return Ok("fb2") }
         let mut z = zipx::Zip::open(p)?;
         let names = z.names();
@@ -54,7 +55,7 @@ pub fn detect(p: &Path) -> Res<&'static str> {
         if has("word/document.xml") { return Ok("docx") }
         if z.get("mimetype").is_some_and(|m| m.starts_with(b"application/vnd.oasis.opendocument.text")) { return Ok("odt") }
         if names.iter().any(|n| n.to_lowercase().ends_with(".fb2")) { return Ok("fb2") }
-        if names.iter().any(|n| ["jpg", "jpeg", "png", "webp"].contains(&ext_of(n).as_str())) { return Ok("cbz") }
+        if names.iter().any(|n| ["jpg", "jpeg", "png", "webp", "gif", "bmp"].contains(&ext_of(n).as_str())) { return Ok("cbz") }
         return Err("unsupported archive".into());
     }
     if by_ext == "txt" || by_ext == "md" || by_ext == "html" { return Ok(by_ext) }

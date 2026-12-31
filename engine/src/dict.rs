@@ -72,15 +72,33 @@ fn stems(w: &str) -> Vec<(String, &'static [&'static str])> {
         let c: Vec<char> = s.chars().collect();
         if end != "s" && end != "es" && c.len() > 2 && c[c.len() - 1] == c[c.len() - 2] { out.push((c[..c.len() - 1].iter().collect(), pos)) }
     } };
+    cut("men", &["man"], N);
     cut("ies", &["y"], N); cut("es", &[""], N); if !w.ends_with("ss") { cut("s", &[""], N) }
     cut("ied", &["y"], V); cut("ed", &["", "e"], V); cut("ing", &["", "e"], V);
     cut("ier", &["y"], A); cut("iest", &["y"], A); cut("er", &["", "e"], A); cut("est", &["", "e"], A);
     out
 }
 
+/// Plain letters for accented ones: "naïve" is listed as "naive".
+fn unaccent(w: &str) -> String {
+    const FROM: &str = "àáâãäåçèéêëìíîïñòóôõöøùúûüýÿāēīōūšž";
+    const TO: &str = "aaaaaaceeeeiiiinoooooouuuuyyaeiousz";
+    let mut o = String::new();
+    for c in w.chars() {
+        match c {
+            '\u{300}'..='\u{36f}' => {}
+            'æ' => o.push_str("ae"),
+            'œ' => o.push_str("oe"),
+            c => o.push(FROM.chars().position(|x| x == c).and_then(|i| TO.chars().nth(i)).unwrap_or(c)),
+        }
+    }
+    o
+}
+
 /// Meanings of a word or short phrase as it was selected on a page.
 pub fn define(path: &str, base: u64, word: &str) -> Res<Vec<Entry>> {
-    let w = word.replace('\u{ad}', "").replace(['\u{2019}', '\u{2018}'], "'").to_lowercase();
+    let w = word.replace('\u{ad}', "").replace(['\u{2019}', '\u{2018}'], "'").replace(['\u{2010}', '\u{2011}'], "-").to_lowercase();
+    let w = [('ﬀ', "ff"), ('ﬁ', "fi"), ('ﬂ', "fl"), ('ﬃ', "ffi"), ('ﬄ', "ffl"), ('ﬅ', "st"), ('ﬆ', "st")].iter().fold(w, |w, (a, b)| w.replace(*a, b));
     let w = w.split_whitespace().collect::<Vec<_>>().join(" ");
     let w = w.trim_matches(|c: char| !c.is_alphanumeric());
     let w = w.strip_suffix("'s").unwrap_or(w);
@@ -88,6 +106,12 @@ pub fn define(path: &str, base: u64, word: &str) -> Res<Vec<Entry>> {
     let mut g = OPEN.lock().unwrap_or_else(|e| e.into_inner());
     if !g.as_ref().is_some_and(|d| d.path == path && d.base == base) { *g = Some(Dict::open(path, base)?) }
     let d = g.as_mut().unwrap();
+    let out = lookup(d, w)?;
+    let plain = unaccent(w);
+    if out.is_empty() && plain != w { lookup(d, &plain) } else { Ok(out) }
+}
+
+fn lookup(d: &mut Dict, w: &str) -> Res<Vec<Entry>> {
     let (mut out, to) = d.find(w)?;
     let mut add = |d: &mut Dict, b: &str, pos: Option<&[&str]>| -> Res<()> {
         for mut e in d.find(b)?.0 {
@@ -99,6 +123,12 @@ pub fn define(path: &str, base: u64, word: &str) -> Res<Vec<Entry>> {
     for b in &to { add(d, b, None)? }
     // Listed irregular forms are complete for verbs, but "leaves" is both a leaf and to leave.
     for (b, pos) in stems(w) { add(d, &b, Some(pos))? }
+    // In a phrase the verb comes first: "looked up", "gave up".
+    if let Some((first, rest)) = w.split_once(' ') {
+        let mut bases = d.find(first)?.1;
+        bases.extend(stems(first).into_iter().map(|x| x.0));
+        for b in bases { add(d, &format!("{b} {rest}"), Some(&["verb"]))? }
+    }
     out.truncate(5);
     Ok(out)
 }

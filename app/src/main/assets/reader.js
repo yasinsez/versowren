@@ -170,13 +170,14 @@ window.LM = (() => {
   }
   function find(q, nth) {
     // Match on whitespace-collapsed text, as the search index does, then map back to real offsets.
-    const fold = c => c === 'İ' || c === 'ı' ? 'i' : c.toLowerCase()[0] || c;
+    const fold = c => c === 'İ' || c === 'ı' ? 'i' : [...c.toLowerCase()][0] || c;
     const map = []; let s = '', sp = true, prev = null;
     for (const [n, o] of nodes) {
       const bl = blockOf(n); if (prev && bl !== prev && !sp) { s += ' '; map.push(o); sp = true; } prev = bl;
-      for (let i = 0; i < n.length; i++) { const c = n.data[i]; if (c === '\u00ad') continue; if (/\s/.test(c)) { if (!sp) { s += ' '; map.push(o + i); sp = true; } } else { s += fold(c); map.push(o + i); sp = false; } }
+      // Whole characters, which may be two units long; the last unit of each maps to its end.
+      for (let i = 0, c; i < n.length; i += c.length) { c = String.fromCodePoint(n.data.codePointAt(i)); if (c === '\u00ad') continue; if (/\s/.test(c)) { if (!sp) { s += ' '; map.push(o + i); sp = true; } } else { const f = fold(c); s += f; for (let u = 1; u < f.length; u++) map.push(o + i); map.push(o + i + (f.length > 1 ? c.length - 1 : 0)); sp = false; } }
     }
-    const k = [...q.trim().replace(/\s+/g, ' ')].map(fold).join('');
+    const k = [...q.replace(/\u00ad/g, '').trim().replace(/\s+/g, ' ')].map(fold).join('');
     let i = -1, from = 0;
     for (let c = 0; c <= nth; c++) { const f = s.indexOf(k, from); if (f < 0) break; i = f; from = f + k.length; }
     if (i < 0) return goto(0);
@@ -191,7 +192,7 @@ window.LM = (() => {
     const flush = () => {
       s = s.replace(/\s/g, ' '); // line breaks in the file are not sentence ends
       const seg = window.Intl && Intl.Segmenter ? [...new Intl.Segmenter(root.lang || undefined, { granularity: 'sentence' }).segment(s)].map(x => [x.index, x.segment]) : [[0, s]];
-      for (const [i, t] of seg) for (let k = 0; k < t.length; k += 1500) { const u = t.slice(k, k + 1500); if (/[\p{L}\p{N}]/u.test(u)) out.push([start + i + k, start + i + k + u.length, u.replace(/\u00ad/g, '')]); }
+      for (const [i, t] of seg) for (let k = 0, e; k < t.length; k = e) { e = k + 1500; if (e < t.length) { const w = t.lastIndexOf(' ', e - 1); if (w > k) e = w + 1; } const u = t.slice(k, e); if (/[\p{L}\p{N}]/u.test(u)) out.push([start + i + k, start + i + k + u.length, u.replace(/\u00ad/g, '')]); }
       s = '';
     };
     for (const [n, o] of nodes) { const b = blockOf(n); if (b !== prev) { flush(); start = o; prev = b; } s += n.data; }

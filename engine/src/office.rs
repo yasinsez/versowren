@@ -1,4 +1,4 @@
-use crate::{book::*, epub::text_of, util::*, zipx::Zip};
+use crate::{book::*, epub::{paras_of, text_of}, util::*, zipx::Zip};
 use roxmltree::{Document, Node};
 use std::collections::HashMap;
 use std::path::Path;
@@ -13,6 +13,7 @@ fn kid<'a, 'b>(n: Node<'a, 'b>, name: &str) -> Option<Node<'a, 'b>> {
 pub fn probe_zip(p: &Path, format: &str) -> Res<(Meta, Option<Vec<u8>>)> {
     let mut z = Zip::open(p)?;
     let mut m = Meta { format: format.into(), ..Default::default() };
+    let mut first = String::new();
     if let Some(b) = z.get(if format == "docx" { "docProps/core.xml" } else { "meta.xml" }) {
         let x = clean_xml(&b);
         if let Ok(d) = Document::parse(&x) {
@@ -20,15 +21,26 @@ pub fn probe_zip(p: &Path, format: &str) -> Res<(Meta, Option<Vec<u8>>)> {
                 match n.tag_name().name() {
                     "title" => m.title = text_of(n),
                     "creator" => m.author = text_of(n),
-                    "initial-creator" if m.author.is_empty() => m.author = text_of(n),
+                    "initial-creator" => first = text_of(n),
                     "description" => m.description = text_of(n),
                     _ => {}
                 }
             }
         }
     }
+    // In ODF the plain creator is whoever saved the file last.
+    if !first.is_empty() { m.author = first }
     let cover = z.get("Thumbnails/thumbnail.png").or_else(|| z.get("docProps/thumbnail.jpeg"));
     Ok((m, cover.filter(|b| image_ext(b).is_some())))
+}
+
+/// Children called `name`, also those inside content controls and other wrappers.
+fn within<'a, 'b>(n: Node<'a, 'b>, name: &str) -> Vec<Node<'a, 'b>> {
+    n.children().flat_map(|c| match c.tag_name().name() {
+        x if x == name => vec![c],
+        "sdt" | "sdtContent" | "customXml" => within(c, name),
+        _ => vec![],
+    }).collect()
 }
 
 struct Docx { rels: HashMap<String, String>, levels: HashMap<String, usize> }
@@ -38,6 +50,13 @@ fn on(rpr: Option<Node>, k: &str) -> bool {
 }
 
 impl Docx {
+    fn pictures(&self, n: Node, o: &mut String) {
+        for b in n.descendants() {
+            let id = match b.tag_name().name() { "blip" => at(b, "embed"), "imagedata" => at(b, "id"), _ => None };
+            if let Some(t) = id.and_then(|i| self.rels.get(i)) { o.push_str(&format!("<img src=\"{}\">", esc(t))) }
+        }
+    }
+
     fn run(&self, r: Node, o: &mut String) {
         let pr = kid(r, "rPr");
         let mut close = vec![];
@@ -59,9 +78,12 @@ impl Docx {
                     let k = if c.tag_name().name().starts_with('f') { "fn" } else { "en" };
                     o.push_str(&format!("<a epub:type=\"noteref\" href=\"#{k}{i}\"><sup>[{i}]</sup></a>"));
                 },
-                "drawing" | "pict" | "object" => for b in c.descendants() {
-                    let id = match b.tag_name().name() { "blip" => at(b, "embed"), "imagedata" => at(b, "id"), _ => None };
-                    if let Some(t) = id.and_then(|i| self.rels.get(i)) { o.push_str(&format!("<img src=\"{}\">", esc(t))) }
+                "drawing" | "pict" | "object" => self.pictures(c, o),
+                // The same thing in several forms: use the first that has a picture.
+                "AlternateContent" => for x in c.children() {
+                    let n = o.len();
+                    self.pictures(x, o);
+                    if o.len() > n { break }
                 },
                 _ => {}
             }
@@ -80,7 +102,7 @@ impl Docx {
                     o.push_str("</a>");
                 }
                 "bookmarkStart" => if let Some(n) = at(c, "name") { o.push_str(&format!("<a id=\"{}\"></a>", esc(n))) },
-                "ins" | "smartTag" | "sdt" | "sdtContent" | "fldSimple" => self.inline(c, o),
+                "ins" | "moveTo" | "smartTag" | "sdt" | "sdtContent" | "customXml" | "fldSimple" => self.inline(c, o),
                 _ => {}
             }
         }
@@ -102,6 +124,7 @@ impl Docx {
             match c.tag_name().name() {
                 "p" => { o.push_str("<p>"); self.para(c, o); o.push_str("</p>") }
                 "tbl" => self.table(c, o),
+                "sdt" | "sdtContent" | "customXml" => self.flat(c, o),
                 _ => {}
             }
         }
@@ -109,9 +132,9 @@ impl Docx {
 
     fn table(&self, t: Node, o: &mut String) {
         o.push_str("<table>");
-        for tr in t.children().filter(|c| c.tag_name().name() == "tr") {
+        for tr in within(t, "tr") {
             o.push_str("<tr>");
-            for tc in tr.children().filter(|c| c.tag_name().name() == "tc") { o.push_str("<td>"); self.flat(tc, o); o.push_str("</td>") }
+            for tc in within(tr, "tc") { o.push_str("<td>"); self.flat(tc, o); o.push_str("</td>") }
             o.push_str("</tr>");
         }
         o.push_str("</table>");
@@ -129,7 +152,7 @@ impl Docx {
                     else { out.block(&format!("<p style=\"text-align:{a}\">{s}</p>"))? }
                 }
                 "tbl" => { let mut s = String::new(); self.table(c, &mut s); out.block(&s)? }
-                "sdt" | "sdtContent" => self.body(c, out)?,
+                "sdt" | "sdtContent" | "customXml" => self.body(c, out)?,
                 _ => {}
             }
         }
@@ -212,13 +235,53 @@ fn odt_inline(n: Node, st: &Styles, o: &mut String) {
             "image" => if let Some(h) = at(c, "href") { o.push_str(&format!("<img src=\"{}\">", esc(h))) },
             "note" => {
                 let cite = kid(c, "note-citation").map(text_of).unwrap_or_default();
-                let body = kid(c, "note-body").map(text_of).unwrap_or_default();
+                let body = kid(c, "note-body").map(paras_of).unwrap_or_default();
                 o.push_str(&format!("<a epub:type=\"noteref\" href=\"#\" title=\"{}\"><sup>[{}]</sup></a>", esc(&body), esc(&cite)));
             }
             "annotation" | "tracked-changes" => {}
+            "text-box" => odt_flow(c, st, o),
             _ => odt_inline(c, st, o),
         }
     }
+}
+
+/// The content of a table cell, list item or text box, one line per block.
+fn odt_flow(n: Node, st: &Styles, o: &mut String) {
+    let mut line = false;
+    for c in n.children() {
+        match c.tag_name().name() {
+            "p" | "h" => { if line { o.push_str("<br>") } odt_inline(c, st, o); line = true }
+            "list" => { odt_list(c, st, o); line = false }
+            "table" => { odt_table(c, st, o); line = false }
+            "section" => { if line { o.push_str("<br>") } odt_flow(c, st, o); line = true }
+            _ => {}
+        }
+    }
+}
+
+fn odt_list(n: Node, st: &Styles, o: &mut String) {
+    o.push_str("<ul>");
+    for li in n.children().filter(|x| ["list-item", "list-header"].contains(&x.tag_name().name())) { o.push_str("<li>"); odt_flow(li, st, o); o.push_str("</li>") }
+    o.push_str("</ul>");
+}
+
+fn odt_table(n: Node, st: &Styles, o: &mut String) {
+    fn rows(n: Node, st: &Styles, o: &mut String) {
+        for r in n.children() {
+            match r.tag_name().name() {
+                "table-row" => {
+                    o.push_str("<tr>");
+                    for t in r.children().filter(|x| x.tag_name().name() == "table-cell") { o.push_str("<td>"); odt_flow(t, st, o); o.push_str("</td>") }
+                    o.push_str("</tr>");
+                }
+                "table-header-rows" | "table-rows" | "table-row-group" => rows(r, st, o),
+                _ => {}
+            }
+        }
+    }
+    o.push_str("<table>");
+    rows(n, st, o);
+    o.push_str("</table>");
 }
 
 fn odt_blocks(n: Node, st: &Styles, out: &mut Out) -> Res<()> {
@@ -233,23 +296,11 @@ fn odt_blocks(n: Node, st: &Styles, out: &mut Out) -> Res<()> {
                 if b { s = format!("<b>{s}</b>") }
                 out.block(&format!("<p>{}</p>", if s.is_empty() { "&nbsp;" } else { &s }))?
             }
-            "list" => {
-                s.push_str("<ul>");
-                for li in c.descendants().filter(|x| x.tag_name().name() == "p" ) { s.push_str("<li>"); odt_inline(li, st, &mut s); s.push_str("</li>") }
-                s.push_str("</ul>");
-                out.block(&s)?
-            }
-            "table" => {
-                s.push_str("<table>");
-                for r in c.descendants().filter(|x| x.tag_name().name() == "table-row") {
-                    s.push_str("<tr>");
-                    for t in r.children().filter(|x| x.tag_name().name() == "table-cell") { s.push_str("<td>"); odt_inline(t, st, &mut s); s.push_str("</td>") }
-                    s.push_str("</tr>");
-                }
-                s.push_str("</table>");
-                out.block(&s)?
-            }
-            "section" | "index-body" | "table-of-content" => odt_blocks(c, st, out)?,
+            // Numbered headings are stored in lists.
+            "list" if c.descendants().any(|x| x.tag_name().name() == "h") => odt_blocks(c, st, out)?,
+            "list" => { odt_list(c, st, &mut s); out.block(&s)? }
+            "table" => { odt_table(c, st, &mut s); out.block(&s)? }
+            "list-item" | "list-header" | "numbered-paragraph" | "section" | "index-body" | "table-of-content" => odt_blocks(c, st, out)?,
             _ => {}
         }
     }
@@ -330,6 +381,6 @@ pub fn convert_doc(p: &Path, dir: &Path) -> Res<Book> {
         }
     }
     let mut out = Out::new(dir, "doc")?;
-    crate::text::plain(&mut out, &s)?;
+    crate::text::plain(&mut out, &s, false)?; // Word marks where paragraphs end
     out.finish("html")
 }

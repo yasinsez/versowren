@@ -1,4 +1,4 @@
-use crate::{book::*, epub::text_of, util::*, zipx::Zip};
+use crate::{book::*, epub::{paras_of, text_of}, util::*, zipx::Zip};
 use base64::Engine;
 use roxmltree::{Document, Node};
 use std::path::Path;
@@ -27,15 +27,15 @@ fn meta(d: &Document) -> Meta {
     let get = |k: &str| child(t, k).map(text_of).unwrap_or_default();
     m.title = get("book-title");
     m.language = get("lang");
-    m.description = get("annotation");
-    m.year = get("date").chars().take(4).collect();
+    m.description = child(t, "annotation").map(paras_of).unwrap_or_default();
+    m.year = child(t, "date").and_then(|d| d.attribute("value")).filter(|v| !v.trim().is_empty()).map(|v| v.trim().to_string()).unwrap_or_else(|| get("date")).chars().take(4).collect();
     m.author = t.children().filter(|c| c.tag_name().name() == "author").map(|a| {
         let v: Vec<String> = ["first-name", "middle-name", "last-name"].iter().filter_map(|k| child(a, k)).map(text_of).filter(|s| !s.is_empty()).collect();
         if v.is_empty() { child(a, "nickname").map(text_of).unwrap_or_default() } else { v.join(" ") }
     }).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
     if let Some(s) = child(t, "sequence") {
         m.series = s.attribute("name").unwrap_or("").into();
-        m.series_index = s.attribute("number").and_then(|n| n.parse().ok()).unwrap_or(0.0);
+        m.series_index = s.attribute("number").map(series_number).unwrap_or(0.0);
     }
     if let Some(p) = d.descendants().find(|n| n.tag_name().name() == "publish-info").and_then(|n| child(n, "publisher")) {
         m.publisher = text_of(p);
@@ -90,20 +90,42 @@ fn idattr(n: Node) -> String {
     n.attribute("id").map(|i| format!(" id=\"{}\"", esc(i))).unwrap_or_default()
 }
 
+fn title(n: Node, out: &mut Out, depth: usize, anchor: &str) -> Res<()> {
+    let ps: Vec<String> = n.children().filter(|c| c.tag_name().name() == "p").map(|p| { let mut s = String::new(); inline(p, &mut s); s }).collect();
+    out.heading(depth.max(1), &format!("{anchor}{}", ps.join("<br>")))
+}
+
+fn table(n: Node) -> String {
+    let mut s = "<table>".to_string();
+    for tr in n.children().filter(|c| c.tag_name().name() == "tr") {
+        s.push_str("<tr>");
+        for td in tr.children().filter(|c| c.is_element()) {
+            let tag = if td.tag_name().name() == "th" { "th" } else { "td" };
+            s.push_str(&format!("<{tag}{}>", idattr(td)));
+            inline(td, &mut s);
+            s.push_str(&format!("</{tag}>"));
+        }
+        s.push_str("</tr>");
+    }
+    s + "</table>"
+}
+
 fn block(n: Node, out: &mut Out, depth: usize) -> Res<()> {
     let simple = |n: Node, tag: &str, cls: &str| { let mut s = format!("<{tag}{cls}{}>", idattr(n)); inline(n, &mut s); s.push_str(&format!("</{tag}>")); s };
     match n.tag_name().name() {
         "section" => {
-            if n.attribute("id").is_some() {
-                if depth <= 2 && child(n, "title").is_some() { out.flush()?; }
-                out.block(&format!("<a{}></a>", idattr(n)))?;
+            let mut anchor = if n.attribute("id").is_some() { format!("<a{}></a>", idattr(n)) } else { String::new() };
+            let titled = child(n, "title").is_some();
+            if !anchor.is_empty() {
+                if depth <= 2 && titled { out.flush()? }
+                if !titled { out.block(&std::mem::take(&mut anchor))? }
             }
-            for c in n.children() { block(c, out, depth + 1)? }
+            for c in n.children() {
+                // The anchor goes inside the title, which may start a new file.
+                if c.tag_name().name() == "title" { title(c, out, depth + 1, &std::mem::take(&mut anchor))? } else { block(c, out, depth + 1)? }
+            }
         }
-        "title" => {
-            let ps: Vec<String> = n.children().filter(|c| c.tag_name().name() == "p").map(|p| { let mut s = String::new(); inline(p, &mut s); s }).collect();
-            out.heading(depth.max(1), &ps.join("<br>"))?;
-        }
+        "title" => title(n, out, depth, "")?,
         "p" => out.block(&simple(n, "p", ""))?,
         "subtitle" => out.block(&simple(n, "h5", ""))?,
         "text-author" => out.block(&simple(n, "p", " style=\"text-align:right\""))?,
@@ -113,22 +135,14 @@ fn block(n: Node, out: &mut Out, depth: usize) -> Res<()> {
         "epigraph" | "cite" | "poem" | "annotation" => {
             // A quotation must not be split across files, so build it in one piece.
             let mut s = format!("<blockquote{}>", idattr(n));
-            for c in n.descendants().filter(|c| ["p", "v", "text-author", "subtitle", "empty-line"].contains(&c.tag_name().name())) {
+            for c in n.descendants().filter(|c| ["p", "v", "text-author", "subtitle", "empty-line", "table"].contains(&c.tag_name().name())) {
+                if c.tag_name().name() == "table" { s.push_str(&table(c)); continue }
                 s.push_str(&simple(c, if c.tag_name().name() == "v" { "div" } else { "p" }, ""));
             }
             s.push_str("</blockquote>");
             out.block(&s)?;
         }
-        "table" => {
-            let mut s = "<table>".to_string();
-            for tr in n.children().filter(|c| c.tag_name().name() == "tr") {
-                s.push_str("<tr>");
-                for td in tr.children().filter(|c| c.is_element()) { s.push_str(&simple(td, if td.tag_name().name() == "th" { "th" } else { "td" }, "")) }
-                s.push_str("</tr>");
-            }
-            s.push_str("</table>");
-            out.block(&s)?;
-        }
+        "table" => out.block(&table(n))?,
         _ => {}
     }
     Ok(())

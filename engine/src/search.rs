@@ -10,7 +10,7 @@ pub struct Hit { pub chapter: usize, pub nth: usize, pub before: String, pub tex
 pub fn find_in(text: &str, query: &str, chapter: usize, limit: usize, out: &mut Vec<Hit>) {
     let fold = |c: char| if c == 'İ' || c == 'ı' { 'i' } else { c.to_lowercase().next().unwrap_or(c) };
     let t: Vec<char> = squash(text).chars().filter(|c| *c != '\u{ad}').collect();
-    let q: Vec<char> = squash(query).chars().map(fold).collect();
+    let q: Vec<char> = squash(query).chars().filter(|c| *c != '\u{ad}').map(fold).collect();
     if q.is_empty() || t.len() < q.len() { return }
     let low: Vec<char> = t.iter().map(|c| fold(*c)).collect();
     let (mut i, mut nth) = (0, 0);
