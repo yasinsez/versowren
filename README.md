@@ -6,6 +6,8 @@ A book reader for Android 8 and newer and for macOS 15 and newer. No ads or acco
 
 **Reading:** pages or scroll, themes, highlights and notes, search, a built-in offline English dictionary, optional on-device translation, and read aloud with a sleep timer.
 
+On the Mac, words you look up are kept in a list and underlined wherever they appear in your books. DjVu pages and comics are not underlined. The list is not synced.
+
 **Library:** collections, favourites, ratings, quotes. Android also has a device scan, reading activity, OPDS catalogs, custom fonts, backup, folder sync and a home-screen widget.
 
 The Mac app copies each book you add into `~/Library/Application Support/Leafmark/books`, so you can move or delete the original. Removing a book from the library puts that copy in the Trash.

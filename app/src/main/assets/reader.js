@@ -84,6 +84,7 @@ window.LM = (() => {
     ::selection{background:${S.accent}55}
     ::highlight(m0){background:#f5cf5a77}::highlight(m1){background:#7ecb8f77}::highlight(m2){background:#7db7ee77}::highlight(m3){background:#f0958f77}
     ::highlight(m4){text-decoration:underline 2px ${S.accent}}
+    ::highlight(word){text-decoration:underline dotted 2px ${S.accent}}
     ::highlight(tts){background:${S.accent}44}::highlight(find){background:#ff9d3b99}`;
   }
 
@@ -198,6 +199,13 @@ window.LM = (() => {
     return out;
   }
 
+  // The chapter's text, block by block, with where each block starts.
+  function blocks() {
+    const out = []; let prev = null;
+    for (const [n, o] of nodes) { const b = blockOf(n); if (b !== prev) { out.push([o, '']); prev = b; } out[out.length - 1][1] += n.data; }
+    return out;
+  }
+
   // ---- selection ----
   let selTimer = 0;
   function selection() {
@@ -210,8 +218,8 @@ window.LM = (() => {
   doc.addEventListener('selectionchange', () => { clearTimeout(selTimer); selTimer = setTimeout(selection, 250); });
 
   // ---- touch ----
-  let x0 = 0, y0 = 0, t0 = 0, multi = false, hadSel = false;
-  addEventListener('touchstart', e => { multi = e.touches.length > 1; x0 = e.touches[0].clientX; y0 = e.touches[0].clientY; t0 = Date.now(); hadSel = !getSelection().isCollapsed; }, { passive: true });
+  let x0 = 0, y0 = 0, t0 = 0, multi = false, hadSel = false, touch = false, mouse = false, tapTimer = 0;
+  addEventListener('touchstart', e => { touch = true; mouse = false; multi = e.touches.length > 1; x0 = e.touches[0].clientX; y0 = e.touches[0].clientY; t0 = Date.now(); hadSel = !getSelection().isCollapsed; }, { passive: true });
   addEventListener('touchmove', e => { if (e.touches.length > 1) multi = true; if (S.paged && getSelection().isCollapsed && e.cancelable) e.preventDefault(); }, { passive: false });
   addEventListener('touchend', e => {
     const c = e.changedTouches[0], dx = c.clientX - x0, dy = c.clientY - y0;
@@ -244,7 +252,10 @@ window.LM = (() => {
     }
     Host.link(url.href);
   }
+  // A mouse drag or double click ends in a click as well, which must not undo the selection it just made.
+  addEventListener('mousedown', e => { if (touch || e.button) return; mouse = true; hadSel = !getSelection().isCollapsed; clearTimeout(tapTimer); }, true);
   addEventListener('click', e => {
+    if (mouse && !getSelection().isCollapsed) return e.preventDefault();
     const a = e.target.closest && e.target.closest('a[href]');
     if (a) { e.preventDefault(); return link(a); }
     if (!getSelection().isCollapsed || hadSel) return clearSel();
@@ -252,7 +263,13 @@ window.LM = (() => {
     if (c && c.startContainer.nodeType === 3) { const o = offsetOf(c.startContainer, c.startOffset), m = marks.find(m => o >= m.start && o <= m.end); if (m) { const b = range(m.start, m.end).getClientRects(); for (const r of b) if (e.clientX >= r.left - 4 && e.clientX <= r.right + 4 && e.clientY >= r.top - 4 && e.clientY <= r.bottom + 4) return Host.mark(m.id); } }
     const fx = e.clientX / W, i = e.target.closest && e.target.closest('img,svg');
     if (i && fx > .3 && fx < .7) { const g = i.tagName.toLowerCase() === 'img' ? i : i.querySelector('image'); const u = g && (g.currentSrc || g.src || g.getAttribute('href') || g.getAttribute('xlink:href')); if (typeof u === 'string' && u && i.getBoundingClientRect().width > 90) return Host.image(new URL(u, location.href).href); }
-    Host.tap(fx, e.clientY / H);
+    const tap = () => Host.tap(fx, e.clientY / H);
+    if (!mouse) return tap();
+    if (e.detail > 1) return;
+    // On text, wait to see whether this is the first half of a double click.
+    let over = false;
+    if (c && c.startContainer.nodeType === 3) { const r = doc.createRange(); r.selectNodeContents(c.startContainer); over = [...r.getClientRects()].some(q => e.clientX >= q.left && e.clientX <= q.right && e.clientY >= q.top && e.clientY <= q.bottom); }
+    if (over) tapTimer = setTimeout(tap, 350); else tap();
   });
 
   // ---- automatic scrolling ----
@@ -270,7 +287,8 @@ window.LM = (() => {
       Promise.race([Promise.all([...imgs, doc.fonts ? doc.fonts.ready : 0]), new Promise(r => setTimeout(r, 900))]).then(go);
     },
     style(s) { const k = anchor; S = s; layout(k); setMarks(marks); if (doc.fonts) doc.fonts.ready.then(() => { if (ready) layout(k); }); },
-    marks: setMarks, goto, gotoId, turn, find, speakAt, follow, clearSel, sentences: () => JSON.stringify(sentences()),
+    marks: setMarks, goto, gotoId, turn, find, speakAt, follow, clearSel, sentences: () => JSON.stringify(sentences()), blocks: () => JSON.stringify(blocks()),
+    words: l => hl('word', l.map(x => range(x[0], x[1])).filter(Boolean)),
     state: () => ({ page, pages, anchor, total }),
     snippet: () => text(anchor, anchor + 140).replace(/\s+/g, ' ').trim(),
     auto(v) { auto = v; last = 0; if (v) requestAnimationFrame(step); },

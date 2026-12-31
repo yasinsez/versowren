@@ -1,11 +1,13 @@
 #if SELFTEST
 // Test driver, only in builds made with `-Xswiftc -DSELFTEST`: reads commands from $LEAFMARK_HOME/in, writes answers to out.
 import AppKit
+import PDFKit
 import WebKit
 
 @MainActor enum SelfTest {
     /// Test windows sit behind others, where WebKit would stop painting.
     static weak var reader: Reader? { didSet { if let w = reader?.view as? WKWebView { _ = w.perform(NSSelectorFromString("_setWindowOcclusionDetectionEnabled:"), with: nil) } } }
+    static var menu = ""
     static func start() { Task {
         let d = Library.shared.home, i = d.appending(path: "in"), o = d.appending(path: "out")
         while true {
@@ -29,6 +31,25 @@ import WebKit
         case "marks": return lib.db.everyMark().map { "\($0.uid.prefix(8)) b\($0.book) k\($0.kind) ch\($0.chapter) \($0.start)-\($0.end) \($0.text.prefix(40)) | \($0.note) del\($0.deleted)" }.joined(separator: "\n")
         case "state": guard let r else { return "no reader" }; return "\(r.book.title) ch\(r.chapter) o\(r.offset) \(String(format: "%.3f", r.progress)) [\(r.footer)] [\(r.place)] moved\(r.hasMoved) picked=\(r.picked?.text ?? "-") marks\(r.marks.count) toast=\(r.toast ?? "-") note=\(r.note?.text.prefix(60) ?? "-") speak=\(r.speaker.active)/\(r.speaker.playing)"
         case "js": guard let w = r?.view as? WKWebView else { return "not a web page" }; do { return "\(try await w.evaluateJavaScript(a, in: nil, contentWorld: .world(name: "leafmark")) ?? "nil")" } catch { return "\((error as NSError).userInfo)" }
+        // Mouse input at window points from the top left of the page: drag x y x2 y2, double x y, click x y, menu x y.
+        case "drag", "double", "click", "menu":
+            guard let v = r?.view, let w = v.window else { return "no reader" }
+            let x = a.split(separator: " ").compactMap { Double($0) }
+            func send(_ t: NSEvent.EventType, _ i: Int, _ n: Int) async {
+                let e = NSEvent.mouseEvent(with: t, location: v.convert(CGPoint(x: x[i], y: v.isFlipped ? x[i + 1] : v.bounds.height - x[i + 1]), to: nil), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: n, pressure: 1)!
+                switch t { case .leftMouseDown: v.mouseDown(with: e); case .leftMouseDragged: v.mouseDragged(with: e); case .rightMouseDown: v.rightMouseDown(with: e); default: v.mouseUp(with: e) }
+                try? await Task.sleep(for: .milliseconds(60))
+            }
+            if p[0] == "menu" { menu = "no menu"; await send(.rightMouseDown, 0, 1); try? await Task.sleep(for: .milliseconds(500)); return menu }
+            await send(.leftMouseDown, 0, 1)
+            if p[0] == "drag" { await send(.leftMouseDragged, 2, 1) }
+            await send(.leftMouseUp, p[0] == "drag" ? 2 : 0, 1)
+            if p[0] == "double" { await send(.leftMouseDown, 0, 2); await send(.leftMouseUp, 0, 2) }
+            return "ok"
+        case "words": return lib.words.map { "\($0.word) \($0.forms) b\($0.book) \($0.meaning.prefix(40))" }.joined(separator: "\n")
+        case "annotations": guard let v = r?.view as? PDFView, let d = v.document else { return "not a PDF" }; return "shown \(v.visiblePages.map { d.index(for: $0) }) " + (0..<min(5, d.pageCount)).map { "\(d.page(at: $0)!.annotations.count)" }.joined(separator: ",")
+        case "forget": if let w = lib.words.first(where: { $0.word == a }) { lib.forget(w) }; return "ok"
+        case "match": let q = a.components(separatedBy: "|"); return WordFinder(q[0].split(separator: ",").map { Word(id: 0, word: String($0), forms: [], meaning: "", book: 0, created: 0) }).ranges(in: q[1]).map { (q[1] as NSString).substring(with: $0) }.joined(separator: ",")
         case "turn": r?.turn(Int(a) ?? 1); return "ok"
         case "go": let x = a.split(separator: " ").compactMap { Int($0) }; r?.jump { r?.go(x[0], x[1]) }; return "ok"
         case "progress": r?.goProgress(Double(a) ?? 0); return "ok"

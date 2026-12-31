@@ -22,8 +22,12 @@ private final class PicturePage: PDFPage {
 
 /// PDF, DjVu and comics. The "chapter" of a position is the page number.
 @MainActor final class PagesReader: Reader {
-    private let pdf = PDFView(), doc: PDFDocument
-    private var observers: [NSObjectProtocol] = [], restoring = true
+    private final class SizedView: PDFView {
+        var resized: () -> Void = {}
+        override func setFrameSize(_ s: NSSize) { super.setFrameSize(s); resized() }
+    }
+    private let pdf = SizedView(), doc: PDFDocument
+    private var observers: [NSObjectProtocol] = [], restoring = true, opened = false
     private var searchable: [String]? // page texts of a DjVu book
 
     /// `password` is asked for by the window when `Locked` is thrown.
@@ -62,11 +66,13 @@ private final class PicturePage: PDFPage {
         toc = t
         pdf.document = d; pdf.autoScales = true; pdf.displaysPageBreaks = true
         restyle()
+        pdf.resized = { [weak self] in DispatchQueue.main.async { self?.arrange(); self?.underline() } }
         observers.append(NotificationCenter.default.addObserver(forName: .PDFViewPageChanged, object: pdf, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.moved() } })
+        observers.append(NotificationCenter.default.addObserver(forName: .PDFViewVisiblePagesChanged, object: pdf, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.underline() } })
         observers.append(NotificationCenter.default.addObserver(forName: .PDFViewSelectionChanged, object: pdf, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.selected() } })
         chapter = max(0, min(d.pageCount - 1, chapter))
-        describe(); marksChanged()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in guard let self else { return }; if let p = doc.page(at: chapter) { pdf.go(to: p) }; DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.restoring = false } }
+        describe(); marksChanged(); wordsChanged()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in guard let self else { return }; if let p = doc.page(at: chapter) { pdf.go(to: p) }; DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.opened = true; self.restoring = false; self.underline() } }
     }
     override var view: NSView { pdf }
 
@@ -134,13 +140,21 @@ private final class PicturePage: PDFPage {
     }
 
     override func restyle() {
-        let s = Settings.shared, t = currentTheme()
+        let t = currentTheme()
         pdf.backgroundColor = NSColor(hex: t.bg).blended(withFraction: 0.08, of: .black) ?? .windowBackgroundColor
-        let two = s.mode == "paged" && s.twoColumns
-        let m: PDFDisplayMode = s.mode == "paged" ? (two ? .twoUp : .singlePage) : .singlePageContinuous
-        if pdf.displayMode != m { let c = chapter; restoring = true; pdf.displayMode = m; pdf.displaysAsBook = two; pdf.autoScales = true; if let p = doc.page(at: c) { pdf.go(to: p) }; DispatchQueue.main.async { self.restoring = false } }
+        arrange()
         // Dark themes turn the pages dark as well, keeping colours recognisable.
         if t.dark { let i = CIFilter(name: "CIColorInvert")!, h = CIFilter(name: "CIHueAdjust", parameters: ["inputAngle": Float.pi])!; pdf.contentFilters = [i, h]; pdf.backgroundColor = .white } else { pdf.contentFilters = [] }
+    }
+    /// One page, two or a scroll. A window taller than it is wide, as on a monitor turned upright, shows one page.
+    private func arrange() {
+        let s = Settings.shared, two = s.mode == "paged" && s.twoColumns && pdf.bounds.width >= pdf.bounds.height
+        let m: PDFDisplayMode = s.mode == "paged" ? (two ? .twoUp : .singlePage) : .singlePageContinuous
+        guard pdf.displayMode != m else { return }
+        let c = chapter
+        restoring = true; pdf.displayMode = m; pdf.displaysAsBook = two; pdf.autoScales = true
+        if let p = doc.page(at: c) { pdf.go(to: p) }
+        DispatchQueue.main.async { self.restoring = !self.opened }
     }
     private var drawn: [(PDFPage, PDFAnnotation)] = []
     override func marksChanged() {
@@ -152,6 +166,26 @@ private final class PicturePage: PDFPage {
                 let a = PDFAnnotation(bounds: l.bounds(for: p), forType: m.color == 4 ? .underline : .highlight, withProperties: nil)
                 a.color = NSColor(hex: markColors[max(0, min(4, m.color))]).withAlphaComponent(m.color == 4 ? 1 : 0.5)
                 p.addAnnotation(a); drawn.append((p, a))
+            }
+        }
+    }
+    private var underlined: [Int: [PDFAnnotation]] = [:], words = WordFinder([])
+    override func wordsChanged() {
+        for (i, l) in underlined { for a in l { doc.page(at: i)?.removeAnnotation(a) } }
+        underlined = [:]; words = finder
+        underline()
+    }
+    /// Looked-up words are marked on a page when it first comes into view. DjVu pages do not say where their words are.
+    private func underline() {
+        guard searchable == nil, !words.isEmpty else { return }
+        for p in pdf.visiblePages {
+            let i = doc.index(for: p)
+            guard underlined[i] == nil else { continue }
+            underlined[i] = words.ranges(in: p.string ?? "").compactMap { p.selection(for: $0) }.flatMap { $0.selectionsByLine() }.map { l in
+                let a = PDFAnnotation(bounds: l.bounds(for: p), forType: .underline, withProperties: nil)
+                a.color = NSColor(hex: 0x0F766E).withAlphaComponent(0.8)
+                p.addAnnotation(a)
+                return a
             }
         }
     }

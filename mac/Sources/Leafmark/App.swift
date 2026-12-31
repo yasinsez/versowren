@@ -91,6 +91,7 @@ struct LibraryView: View {
                     Label("Favourites", systemImage: "heart").tag("favorites")
                     Label("Finished", systemImage: "checkmark.circle").tag("done")
                     Label("Quotes and notes", systemImage: "quote.opening").tag("quotes")
+                    Label("Looked-up words", systemImage: "character.book.closed").tag("words").badge(lib.words.count)
                 }
                 Section("Collections") {
                     ForEach(lib.shelves) { s in Label(s.name, systemImage: "square.stack").tag("shelf:\(s.id)").badge(s.count).contextMenu {
@@ -104,6 +105,7 @@ struct LibraryView: View {
         } detail: {
             Group {
                 if section == "quotes" { QuotesView(query: query) { reading = $0 } }
+                else if section == "words" { WordsView(query: query) { reading = $0 } }
                 else if lib.books.isEmpty { ContentUnavailableView { Label("No books yet", systemImage: "books.vertical") } description: { Text("Drop books or folders here, or choose them.") } actions: { Button("Add Books…") { pick() }.buttonStyle(.borderedProminent) } }
                 else if shown.isEmpty { ContentUnavailableView(query.isEmpty ? "Nothing here yet" : "No matching books", systemImage: "book.closed") }
                 else { grid }

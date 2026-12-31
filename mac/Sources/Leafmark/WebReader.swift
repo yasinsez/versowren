@@ -16,7 +16,11 @@ import WebKit
     final class PageView: WKWebView {
         var resized: () -> Void = {}
         override func setFrameSize(_ s: NSSize) { super.setFrameSize(s); resized() }
-        override func willOpenMenu(_ m: NSMenu, with e: NSEvent) { m.items.removeAll { ["WKMenuItemIdentifierReload", "WKMenuItemIdentifierGoBack", "WKMenuItemIdentifierGoForward", "WKMenuItemIdentifierOpenLink", "WKMenuItemIdentifierOpenLinkInNewWindow", "WKMenuItemIdentifierDownloadLinkedFile", "WKMenuItemIdentifierSearchWeb"].contains($0.identifier?.rawValue) } }
+        override func willOpenMenu(_ m: NSMenu, with e: NSEvent) { m.items.removeAll { ["WKMenuItemIdentifierReload", "WKMenuItemIdentifierGoBack", "WKMenuItemIdentifierGoForward", "WKMenuItemIdentifierOpenLink", "WKMenuItemIdentifierOpenLinkInNewWindow", "WKMenuItemIdentifierDownloadLinkedFile", "WKMenuItemIdentifierSearchWeb"].contains($0.identifier?.rawValue) }
+            #if SELFTEST
+            SelfTest.menu = m.items.map(\.title).joined(separator: ","); m.removeAllItems()
+            #endif
+        }
     }
 
     init(_ b: Book, dir: URL, content: Content) {
@@ -67,7 +71,8 @@ import WebKit
     private func style() -> String {
         let s = Settings.shared, t = currentTheme(), w = web.bounds.width, h = web.bounds.height
         laidOut = web.bounds.size
-        let two = s.mode == "paged" && s.twoColumns && w > 900
+        // A window taller than it is wide, as on a monitor turned upright, shows one page.
+        let two = s.mode == "paged" && s.twoColumns && w > 900 && w > h
         // Long lines are hard to read, so a wide window grows its margins instead.
         let margin = two ? max(s.margin, (w - 1500) / 4) : max(s.margin, (w - s.fontSize * 40) / 2)
         let hex = { (c: UInt32) in String(format: "#%06x", c) }
@@ -94,6 +99,21 @@ import WebKit
 
     override func restyle() { if ready { js("LM_PAGED=\(Settings.shared.mode == "paged");LM.style(\(style()))") } }
     override func marksChanged() { if ready { js("LM.marks(\(marksJson()))") } }
+    override func wordsChanged() {
+        guard ready else { return }
+        let f = finder, c = chapter
+        if f.isEmpty { js("LM.words([])"); return }
+        web.evaluateJavaScript("LM.blocks()", in: nil, in: Self.world) { [weak self] r in
+            let s = (try? r.get()) as? String ?? "[]"
+            Task {
+                let found = await Task.detached { ((try? JSONSerialization.jsonObject(with: Data(s.utf8))) as? [[Any]] ?? []).flatMap { b in
+                    let o = b.first as? Int ?? 0
+                    return f.ranges(in: b.last as? String ?? "").map { [o + $0.location, o + NSMaxRange($0)] }
+                } }.value
+                if let self, self.ready, self.chapter == c { self.js("LM.words(\(self.json(found)))") }
+            }
+        }
+    }
     override func clearSelection() { super.clearSelection(); if ready { js("LM.clearSel()") } }
 
     // ---- moving ----
@@ -154,7 +174,7 @@ import WebKit
             ready = true; quiet = false
             if laidOut != web.bounds.size { quiet = true; restyle() }
             if pendingFraction >= 0 { applyFraction() }
-            marksChanged()
+            marksChanged(); wordsChanged()
             waiting.forEach { $0.resume() }; waiting = []
         case "position":
             let page = Int(n(2)), pages = max(1, Int(n(3))), len = Int(n(4)), end = n(5) != 0

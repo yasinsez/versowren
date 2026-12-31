@@ -19,6 +19,7 @@ final class Settings: ObservableObject {
     @AppStorage("publisher") var publisher = false
     @AppStorage("mode") var mode = "paged"
     @AppStorage("columns") var twoColumns = true
+    @AppStorage("underlineWords") var underlineWords = true
     @AppStorage("animate") var animate = true
     @AppStorage("sort") var sort = "opened"
     @AppStorage("folders") var folders = ""
@@ -39,6 +40,7 @@ final class Settings: ObservableObject {
     private(set) var shelves: [Shelf] = []
     private(set) var links: [Int64: Set<Int64>] = [:]
     private(set) var version = 0
+    private(set) var words: [Word] = []
     var cloudStatus = CloudStatus()
     var busy: String?
     var message: String?
@@ -58,7 +60,16 @@ final class Settings: ObservableObject {
         refresh()
     }
 
-    func refresh() { books = db.books(); shelves = db.shelves(); links = db.shelfLinks(); version += 1 }
+    func refresh() { books = db.books(); shelves = db.shelves(); links = db.shelfLinks(); words = db.words(); version += 1 }
+    /// Keeps a looked-up word, together with the spelling it was selected in.
+    func learn(_ seen: String, _ e: WordEntry, in book: Int64) {
+        let seen = seen.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters)).replacingOccurrences(of: "\n", with: " ").lowercased(), old = words.first { $0.word == e.word }
+        guard old?.forms.contains(seen) != true else { return }
+        do { try db.putWord(e.word, forms: (old?.forms ?? []) + [seen], meaning: e.senses.first?.text ?? "", book: book) } catch { message = error.localizedDescription }
+        wordsChanged()
+    }
+    func forget(_ w: Word) { do { try db.removeWord(w.id) } catch { message = error.localizedDescription }; wordsChanged() }
+    private func wordsChanged() { words = db.words(); NotificationCenter.default.post(name: .words, object: nil) }
     func edit(_ f: (Database) throws -> Void) { do { try f(db) } catch { message = error.localizedDescription }; refresh() }
     func cover(_ b: Book) -> URL { home.appending(path: "covers/\(b.id).jpg") }
 

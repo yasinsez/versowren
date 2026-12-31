@@ -32,6 +32,7 @@ struct ReaderWindow: View {
         .task(id: id) { await open(nil) }
         .onDisappear { reader?.close(); if let keys { NSEvent.removeMonitor(keys) }; keys = nil }
         .onReceive(NotificationCenter.default.publisher(for: .synced)) { _ in reader?.synced() }
+        .onReceive(NotificationCenter.default.publisher(for: .words)) { _ in reader?.wordsChanged() }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in if let r = reader { r.save(); r.hasMoved = false } }
         .onReceive(settings.objectWillChange) { _ in DispatchQueue.main.async { reader?.restyle() } }
         // The window's own colours follow the page, whatever the Mac's appearance is.
@@ -112,7 +113,7 @@ private struct SelectionCard: View {
     private var text: String { picked.text.trimmingCharacters(in: .whitespacesAndNewlines) }
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if text.count <= 60 && text.split(whereSeparator: \.isWhitespace).count <= 4 { Meaning(text: text, language: reader.book.language).id(text); Divider() }
+            if text.count <= 60 && text.split(whereSeparator: \.isWhitespace).count <= 4 { Meaning(text: text, book: reader.book).id(text); Divider() }
             else if !Settings.shared.translateTo.isEmpty { ScrollView { Translated(text: text, from: reader.book.language) }.frame(maxHeight: 180).fixedSize(horizontal: false, vertical: true); Divider() }
             HStack {
                 ForEach(0..<5) { i in Button { reader.quote(i) } label: { Circle().fill(Color(hex: markColors[i])).frame(width: 24, height: 24).overlay { if i == 4 { Text("U").font(.caption.bold()).foregroundStyle(.white) } } }.buttonStyle(.plain).help(i == 4 ? "Underline" : "Highlight").accessibilityLabel(i == 4 ? "Underline" : "Highlight in colour \(i + 1)") }
@@ -133,12 +134,12 @@ private struct SelectionCard: View {
 }
 
 private struct Meaning: View {
-    let language: String
+    let language: String, book: Int64
     @State private var word: String
     @State private var list: [WordEntry]?
     @State private var more = false
-    init(text: String, language: String) { self.language = language; _word = State(initialValue: text) }
-    private var english: Bool { language.isEmpty || language.lowercased().hasPrefix("en") }
+    init(text: String, book: Book) { language = book.language; self.book = book.id; _word = State(initialValue: text) }
+    private var english: Bool { isEnglish(language) }
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 6) {
@@ -158,7 +159,11 @@ private struct Meaning: View {
             }.frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(maxHeight: more ? 340 : 200).fixedSize(horizontal: false, vertical: true)
-        .task(id: word) { let w = word, look = english; list = look ? await Task.detached { Engine.define(w) }.value : [] }
+        .task(id: word) { let w = word, look = english; list = look ? await Task.detached { Engine.define(w) }.value : []
+            // Only a meaning that stayed open for a moment counts, not a word passed over while selecting more.
+            try? await Task.sleep(for: .seconds(1))
+            if !Task.isCancelled, let e = list?.first { Library.shared.learn(w, e, in: book) }
+        }
     }
 }
 
@@ -265,6 +270,7 @@ private struct DisplayPanel: View {
             Toggle("Switch to Night when the Mac is dark", isOn: $s.followNight)
             Picker("Layout", selection: $s.mode) { Text("Pages").tag("paged"); Text("Scroll").tag("scroll") }.pickerStyle(.segmented)
             Toggle("Two pages side by side when there is room", isOn: $s.twoColumns).disabled(s.mode != "paged")
+            Toggle("Underline words I have looked up", isOn: $s.underlineWords).onChange(of: s.underlineWords) { NotificationCenter.default.post(name: .words, object: nil) }
             if !paged {
                 Slider(value: $s.fontSize, in: 12...40, step: 1) { Text("Text size") }
                 Slider(value: $s.lineHeight, in: 1.1...2.2) { Text("Line spacing") }
@@ -275,6 +281,6 @@ private struct DisplayPanel: View {
                 Toggle("Use the publisher's own style", isOn: $s.publisher)
                 Toggle("Animate page turns", isOn: $s.animate)
             }
-        }.formStyle(.grouped).frame(width: 400, height: paged ? 250 : 540)
+        }.formStyle(.grouped).frame(width: 400, height: paged ? 290 : 580)
     }
 }

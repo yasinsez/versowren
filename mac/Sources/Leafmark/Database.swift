@@ -40,7 +40,8 @@ final class Database {
             CREATE TABLE IF NOT EXISTS marks(id INTEGER PRIMARY KEY, uid TEXT UNIQUE NOT NULL, book INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE, kind INTEGER NOT NULL, chapter INTEGER NOT NULL, start INTEGER NOT NULL, stop INTEGER NOT NULL,
             text TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', color INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL, updated INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0)
             """,
-            "CREATE INDEX IF NOT EXISTS marks_book ON marks(book)"] { try run(s) }
+            "CREATE INDEX IF NOT EXISTS marks_book ON marks(book)",
+            "CREATE TABLE IF NOT EXISTS words(id INTEGER PRIMARY KEY, word TEXT UNIQUE NOT NULL, forms TEXT NOT NULL, meaning TEXT NOT NULL, book INTEGER REFERENCES books(id) ON DELETE SET NULL, created INTEGER NOT NULL)"] { try run(s) }
     }
 
     struct Row {
@@ -110,6 +111,12 @@ final class Database {
     func renameShelf(_ id: Int64, _ name: String) throws { try run("UPDATE OR IGNORE shelves SET name=? WHERE id=?", name, id) }
     func removeShelf(_ id: Int64) throws { try run("DELETE FROM shelves WHERE id=?", id) }
     func put(_ book: Int64, on shelf: Int64, _ on: Bool) throws { try run(on ? "INSERT OR IGNORE INTO shelf_books(shelf,book) VALUES(?,?)" : "DELETE FROM shelf_books WHERE shelf=? AND book=?", shelf, book) }
+
+    func words() -> [Word] { query("SELECT id,word,forms,meaning,book,created FROM words ORDER BY created DESC, id DESC") { Word(id: $0.long(0), word: $0.text(1), forms: $0.text(2).split(separator: "\n").map(String.init), meaning: $0.text(3), book: $0.long(4), created: $0.long(5)) } }
+    func putWord(_ word: String, forms: [String], meaning: String, book: Int64) throws {
+        try run("INSERT INTO words(word,forms,meaning,book,created) VALUES(?,?,?,?,?) ON CONFLICT(word) DO UPDATE SET forms=excluded.forms", word, forms.joined(separator: "\n"), meaning, book, nowMs())
+    }
+    func removeWord(_ id: Int64) throws { try run("DELETE FROM words WHERE id=?", id) }
 
     private func mark(_ r: Row) -> Mark { Mark(id: r.long(0), uid: r.text(1), book: r.long(2), kind: r.int(3), chapter: r.int(4), start: r.int(5), end: r.int(6), text: r.text(7), note: r.text(8), color: r.int(9), created: r.long(10), updated: r.long(11), deleted: r.bool(12)) }
     func marks(_ book: Int64) -> [Mark] { query("SELECT * FROM marks WHERE book=? AND deleted=0 ORDER BY chapter, start, created", book, map: mark) }

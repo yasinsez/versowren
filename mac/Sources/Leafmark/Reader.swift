@@ -5,6 +5,7 @@ import SwiftUI
 import WebKit
 
 struct Picked: Equatable { var text: String, start: Int, end: Int, top: Double }
+func isEnglish(_ language: String) -> Bool { language.isEmpty || language.lowercased().hasPrefix("en") }
 struct Sentence { let start: Int, text: String }
 
 /// What the reader window needs, whichever kind of book is open.
@@ -47,6 +48,9 @@ struct Sentence { let start: Int, text: String }
     func find(_ q: String) async -> [Hit] { [] }
     func restyle() {}
     func marksChanged() {}
+    func wordsChanged() {}
+    /// Looked-up words to underline here. The dictionary is English, so other languages have none.
+    var finder: WordFinder { WordFinder(Settings.shared.underlineWords && isEnglish(book.language) ? lib.words : []) }
     func clearSelection() { picked = nil }
     func bookmarkHere() -> Mark? { nil }
     func addBookmark() {}
