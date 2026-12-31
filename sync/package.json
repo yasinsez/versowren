@@ -5,7 +5,7 @@
   "scripts": {
     "dev": "wrangler d1 migrations apply leafmark --local && wrangler dev",
     "test": "node --test test/*.test.js",
-    "deploy": "wrangler d1 migrations apply leafmark --remote && wrangler deploy"
+    "deploy": "C=wrangler.jsonc; if [ -f wrangler.local.jsonc ]; then C=wrangler.local.jsonc; fi; wrangler d1 migrations apply leafmark --remote -c $C && wrangler deploy -c $C"
   },
   "devDependencies": { "wrangler": "^4.177.0" }
 }

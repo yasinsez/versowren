@@ -17,6 +17,8 @@ You need Node.js and a Cloudflare account.
 
        npx wrangler d1 create leafmark
 
+   To keep the id out of git, put it in a copy named `wrangler.local.jsonc` instead. `npm run deploy` uses that file when it exists; add `-c wrangler.local.jsonc` to other `wrangler` commands.
+
 3. Create the tables and publish the Worker. This prints the server address:
 
        npm run deploy
