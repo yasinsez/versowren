@@ -193,13 +193,17 @@ private struct SpeechBar: View {
     let speaker: Speaker
     @Binding var more: Bool
     var body: some View {
-        HStack(spacing: 26) {
-            Button("Previous sentence", systemImage: "backward.fill") { speaker.skip(-1) }
-            Button(speaker.playing ? "Pause" : "Play", systemImage: speaker.playing ? "pause.fill" : "play.fill") { speaker.toggle() }.font(.title2)
-            Button("Next sentence", systemImage: "forward.fill") { speaker.skip(1) }
-            Button("Voice and sleep timer", systemImage: "slider.horizontal.3") { more.toggle() }.popover(isPresented: $more) { VoicePanel(speaker: speaker) }
-            Button("Stop reading aloud", systemImage: "xmark") { speaker.stop() }
-        }.labelStyle(.iconOnly).buttonStyle(.plain).frame(maxWidth: .infinity).frame(height: 44).background(.bar)
+        HStack(spacing: 10) {
+            button("Previous sentence", "backward.fill", 22) { speaker.skip(-1) }
+            button(speaker.playing ? "Pause" : "Play", speaker.playing ? "pause.fill" : "play.fill", 30) { speaker.toggle() }
+            button("Next sentence", "forward.fill", 22) { speaker.skip(1) }
+            button("Voice and sleep timer", "slider.horizontal.3", 18) { more.toggle() }.popover(isPresented: $more) { VoicePanel(speaker: speaker) }
+            button("Stop reading aloud", "xmark", 18) { speaker.stop() }
+        }.labelStyle(.iconOnly).buttonStyle(.plain).frame(maxWidth: .infinity).frame(height: 60).background(.bar)
+    }
+    /// The whole area around the picture can be clicked, not only its lines.
+    private func button(_ title: String, _ image: String, _ size: CGFloat, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) { Label(title, systemImage: image).font(.system(size: size)).frame(width: 64, height: 52).contentShape(.rect) }.help(title)
     }
 }
 
