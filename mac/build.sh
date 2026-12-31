@@ -9,6 +9,8 @@ fi
 export MACOSX_DEPLOYMENT_TARGET=15.0
 (cd ../engine && cargo build --release --lib)
 set -- -c release --build-system native ${SDKROOT:+--sdk "$SDKROOT"} $SWIFT_FLAGS
+# SwiftPM does not see changes in the Rust library, so remove the old program to have it linked again.
+rm -f "$(swift build "$@" --show-bin-path)/Leafmark"
 swift build "$@"
 APP="${APP:-build/Versowren.app}"
 rm -rf "$APP"
