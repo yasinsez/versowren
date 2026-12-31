@@ -150,7 +150,7 @@ object Speaker {
     private fun next() { gen++; if (source?.advance() != true) stop() }
 
     fun toggle() = if (playing) pause() else resume()
-    fun pause() { if (!active) return; playing = false; gen++; tts?.stop(); changed() }
+    fun pause() { if (!active) return; playing = false; gen++; tts?.stop(); App.library.cloudSoon(1500); changed() }
     fun resume() { if (!active) return; playing = true; if (ready) speak(); changed() }
     fun skip(d: Int) { if (!active) return; at = (at + d).coerceIn(0, list.size); if (playing && ready) speak() else list.getOrNull(at)?.let { source?.highlight(it.start, it.end) } }
     fun retune() { if (playing && ready) speak() }
@@ -159,6 +159,7 @@ object Speaker {
         tts?.stop(); tts?.shutdown(); tts = null; ready = false
         active = false; playing = false; sleepAt = 0
         source?.highlight(-1, -1); source = null; list = emptyList()
+        App.library.cloudSoon(1500) // the place where the voice stopped
         focus?.let { app.getSystemService(AudioManager::class.java).abandonAudioFocusRequest(it) }; focus = null
         changed()
     }

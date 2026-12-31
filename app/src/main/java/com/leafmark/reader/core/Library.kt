@@ -187,14 +187,29 @@ class Library(private val ctx: Context) {
     }
     fun clearCache() = scope.launch { synchronized(cache) { cache.listFiles()?.forEach { it.deleteRecursively() } } }
 
-    fun savePosition(id: Long, chapter: Int, offset: Int, progress: Float, moved: Boolean) = scope.launch {
-        val b = db.book(id) ?: return@launch
+    private var soon: kotlinx.coroutines.Job? = null
+    private var due = 0L
+    /** Sends a new place within [ms], however often it changes until then. */
+    @Synchronized fun cloudSoon(ms: Long) {
+        val t = android.os.SystemClock.elapsedRealtime() + ms
+        if (soon?.isActive == true && due <= t) return
+        soon?.cancel(); due = t
+        soon = scope.launch { kotlinx.coroutines.delay(ms); scope.launch { if (cloud.sync()) refresh() } }
+    }
+
+    /** [at] is when the reader got there, or 0 if the book was only opened. */
+    fun savePosition(id: Long, chapter: Int, offset: Int, progress: Float, at: Long) = scope.launch {
+        db.tx { place(id, chapter, offset, progress, at) }
+        refresh()
+    }
+    private fun place(id: Long, chapter: Int, offset: Int, progress: Float, at: Long) {
+        val b = db.book(id) ?: return
         val status = if (progress >= 0.995f) Status.DONE else if (b.status == Status.DONE) Status.DONE else Status.READING
         val now = System.currentTimeMillis()
         // A page redrawn at another size may start at a slightly different letter. Only real reading counts as moving.
-        if (moved && (b.chapter != chapter || b.offset != offset || b.progress != progress)) db.update(id, "chapter" to chapter, "pos" to offset, "progress" to progress, "opened" to now, "moved" to now, "status" to status)
+        // Saves may finish out of order, and a sync may have brought a later place: the latest one stays.
+        if (at > b.moved && (b.chapter != chapter || b.offset != offset || b.progress != progress)) db.update(id, "chapter" to chapter, "pos" to offset, "progress" to progress, "opened" to now, "moved" to at, "status" to status)
         else db.update(id, "opened" to now, "status" to status)
-        refresh()
     }
     fun logSession(id: Long, seconds: Long, chars: Int) { if (seconds >= 5) scope.launch { db.addSession(id, LocalDate.now().toEpochDay(), seconds, chars); refresh() } }
 

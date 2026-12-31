@@ -6,7 +6,7 @@ import WebKit
 
 struct Picked: Equatable { var text: String, start: Int, end: Int, top: Double }
 func isEnglish(_ language: String) -> Bool { language.isEmpty || language.lowercased().hasPrefix("en") }
-struct Sentence { let start: Int, text: String }
+struct Sentence { let start: Int, end: Int, text: String }
 
 /// What the reader window needs, whichever kind of book is open.
 @MainActor @Observable class Reader: NSObject {
@@ -28,10 +28,7 @@ struct Sentence { let start: Int, text: String }
     var canGoBack = false
     var toast: String?
     @ObservationIgnored private var history: [(Int, Int)] = []
-    /// True once the reader has turned a page since the book was opened or last synced.
-    @ObservationIgnored var hasMoved = false
-    /// Set while a sync moves the page, which must not count as reading.
-    @ObservationIgnored var quiet = false
+    /// When the place shown here was reached, on this device or another.
     @ObservationIgnored private var known: Int64
     @ObservationIgnored lazy var speaker = Speaker(self)
 
@@ -40,7 +37,9 @@ struct Sentence { let start: Int, text: String }
     // Each kind of book supplies these.
     var view: NSView { fatalError() }
     func turn(_ d: Int) {}
-    func go(_ chapter: Int, _ offset: Int) {}
+    /// `reading` is false when a sync moves the page, which must not count as reading.
+    func go(_ chapter: Int, _ offset: Int, reading: Bool = true) {}
+    func isAt(_ b: Book) -> Bool { b.chapter == chapter && b.offset == offset }
     func goProgress(_ p: Double) {}
     func goToc(_ t: TocItem) {}
     func goHit(_ h: Hit) {}
@@ -54,13 +53,20 @@ struct Sentence { let start: Int, text: String }
     func clearSelection() { picked = nil }
     func bookmarkHere() -> Mark? { nil }
     func addBookmark() {}
-    func sentences() async -> [Sentence] { [] }
+    /// The text to read aloud, and the letter to begin at. Nil if the book was closed meanwhile.
+    func sentences() async -> (from: Int, list: [Sentence])? { nil }
     func speaking(_ s: Sentence?) {}
     func spoke(_ s: Sentence, _ k: Int) {}
     func advance() async -> Bool { false }
-    func close() { save(); speaker.stop(); lib.sync() }
+    func close() { speaker.stop(); save(); lib.sync() }
 
-    func save() { lib.savePosition(book.id, chapter, offset, progress, moved: hasMoved); if hasMoved { known = lib.db.book(book.id)?.moved ?? known } }
+    /// Notes that the book was opened, without claiming that its place was read just now.
+    func save() { lib.savePosition(book.id, chapter, offset, progress, at: 0) }
+    /// The reader or the voice has moved to the current place.
+    func read() {
+        known = max(nowMs(), known + 1) // always later than the place it follows, even if the other device's clock runs ahead
+        lib.savePosition(book.id, chapter, offset, progress, at: known)
+    }
     func jump(_ f: () -> Void) { history.append((chapter, offset)); if history.count > 50 { history.removeFirst() }; canGoBack = true; f() }
     func back() { guard let (c, o) = history.popLast() else { return }; canGoBack = !history.isEmpty; go(c, o) }
     func loadMarks() { marks = lib.db.marks(book.id); marksChanged() }
@@ -76,10 +82,10 @@ struct Sentence { let start: Int, text: String }
     /// Take over a newer place or newer notes that a sync brought in while this book was open.
     func synced() {
         loadMarks()
-        guard let b = lib.db.book(book.id), b.moved > known, // newer than the last page turned here
-               b.chapter != chapter || b.offset != offset else { return }
-        known = b.moved; quiet = true; hasMoved = false
-        jump { go(b.chapter, b.offset) }
+        guard let b = lib.db.book(book.id), b.moved > known else { return } // newer than the last page turned here
+        known = b.moved
+        guard !isAt(b) else { return }
+        jump { go(b.chapter, b.offset, reading: false) }
         show("Moved to where you stopped on another device")
     }
     func show(_ t: String) { toast = t; Task { try? await Task.sleep(for: .seconds(4)); if toast == t { toast = nil } } }
@@ -107,11 +113,12 @@ struct Sentence { let start: Int, text: String }
     }
 
     func sleepIn(_ m: Int) { sleepMinutes = m; stopAt = m == 0 ? nil : Date().addingTimeInterval(Double(m) * 60) }
-    func start() { Task { await load(from: reader?.offset ?? 0) } }
-    private func load(from o: Int) async {
-        guard let r = reader else { return }
-        list = await r.sentences()
-        at = list.firstIndex { $0.start + $0.text.utf16.count > o } ?? list.count
+    @ObservationIgnored private var run = 0
+    func start() { run += 1; let n = run; Task { await load(n) } }
+    private func load(_ n: Int) async {
+        guard let s = await reader?.sentences(), n == run else { return } // stopped or closed meanwhile
+        list = s.list
+        at = list.firstIndex { $0.end > s.from } ?? list.count
         active = true; playing = true
         say()
     }
@@ -119,7 +126,8 @@ struct Sentence { let start: Int, text: String }
         guard active, playing else { return }
         guard at < list.count else {
             current = nil
-            Task { if let r = reader, await r.advance() { await load(from: 0) } else { stop() } }
+            let n = run
+            Task { let more = await reader?.advance() == true; guard n == run else { return }; if more { await load(n) } else { stop() } }
             return
         }
         let s = Settings.shared, u = AVSpeechUtterance(string: list[at].text)
@@ -137,7 +145,7 @@ struct Sentence { let start: Int, text: String }
     func toggle() { if playing { playing = false; hush() } else { playing = true; say() } }
     func skip(_ d: Int) { at = max(0, min(list.count - 1, at + d)); hush(); if playing { say() } else if list.indices.contains(at) { reader?.speaking(list[at]) } }
     func retune() { if playing { hush(); say() } }
-    func stop() { active = false; playing = false; stopAt = nil; sleepMinutes = 0; hush(); reader?.speaking(nil); list = [] }
+    func stop() { run += 1; active = false; playing = false; stopAt = nil; sleepMinutes = 0; hush(); reader?.speaking(nil); list = [] }
 
     nonisolated func speechSynthesizer(_ s: AVSpeechSynthesizer, didFinish u: AVSpeechUtterance) { Task { @MainActor in
         guard u === self.current else { return }

@@ -123,8 +123,10 @@ class ReaderActivity : ComponentActivity() {
             val b = withContext(Dispatchers.IO) { lib.db.book(id) } ?: throw Exception("This book is no longer in the library.")
             title = b.title
             if (!withContext(Dispatchers.IO) { java.io.File(b.path).canRead() }) throw Exception("The file is missing or cannot be read:\n${b.path}")
-            view = if (b.isPaged) PagesView(this@ReaderActivity, b, scope, withContext(Dispatchers.IO) { PageDoc.open(lib, b, password) }.also { if (it.count == 0) throw Exception("This book has no pages.") })
-            else { val (d, c) = withContext(Dispatchers.IO) { lib.open(b) }; HtmlView(this@ReaderActivity, b, scope, d, c, ::isDark).also { v -> v.failed = { error = it; view = null } } }
+            // Preparing a book can take a while, and a sync may bring a newer place meanwhile.
+            suspend fun latest() = withContext(Dispatchers.IO) { lib.db.book(id) } ?: b
+            view = if (b.isPaged) { val doc = withContext(Dispatchers.IO) { PageDoc.open(lib, b, password) }; if (doc.count == 0) throw Exception("This book has no pages."); PagesView(this@ReaderActivity, latest(), scope, doc) }
+            else { val (d, c) = withContext(Dispatchers.IO) { lib.open(b) }; HtmlView(this@ReaderActivity, latest(), scope, d, c, ::isDark).also { v -> v.failed = { error = it; view = null } } }
             view?.resumed()
             view!!.save()
         } catch (e: PasswordNeeded) { askPassword = true } catch (e: Throwable) { if (e is kotlinx.coroutines.CancellationException) throw e; error = e.message?.replaceFirstChar(Char::uppercase) ?: "This book cannot be opened." }
@@ -471,7 +473,7 @@ class ReaderActivity : ComponentActivity() {
                 SwitchRow("Heavier text", prefs.bold) { set { prefs.bold = it } }
                 SwitchRow("Keep the publisher's styling", prefs.publisherStyle) { set { prefs.publisherStyle = it } }
             } else {
-                Text("Layout", style = MaterialTheme.typography.titleSmall); Choice(listOf("scroll" to "Continuous", "pages" to "Single pages"), prefs.pagedMode) { val c = v.chapter; prefs.pagedMode = it; v.scope.launch { delay(80); v.go(c, 0) } }
+                Text("Layout", style = MaterialTheme.typography.titleSmall); Choice(listOf("scroll" to "Continuous", "pages" to "Single pages"), prefs.pagedMode) { val c = v.chapter; prefs.pagedMode = it; v.scope.launch { delay(80); v.go(c, 0, false) } }
                 SwitchRow("Crop empty margins", prefs.cropMargins) { prefs.cropMargins = it }
                 SwitchRow("Apply page colours", prefs.tintPages) { prefs.tintPages = it }
                 SwitchRow("Right-to-left page order", prefs.mangaOrder) { prefs.mangaOrder = it }

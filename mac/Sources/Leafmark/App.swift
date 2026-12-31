@@ -9,6 +9,14 @@ final class Delegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ n: Notification) { SelfTest.start() }
     #endif
     func applicationDidBecomeActive(_ n: Notification) { Task { @MainActor in Library.shared.sync() } }
+    /// Sends the last place to the other devices before the app goes, but holds it up for three seconds at most.
+    /// It works off the main thread and is waited for here, so quitting cannot get stuck on it.
+    func applicationWillTerminate(_ n: Notification) {
+        guard let cloud = MainActor.assumeIsolated({ Library.shared.cloudStatus.on ? Library.shared.cloud : nil }) else { return }
+        let done = DispatchSemaphore(value: 0)
+        Task.detached { await cloud.finish(); done.signal() }
+        _ = done.wait(timeout: .now() + 3)
+    }
     func applicationShouldTerminateAfterLastWindowClosed(_ a: NSApplication) -> Bool { false }
 }
 
@@ -80,6 +88,10 @@ struct LibraryView: View {
         Group { if let id = reading { ReaderWindow(id: id) { reading = nil; lib.refresh() }.id(id) } else { library } }
             .task { await lib.rescan(); lib.sync() }
             .onOpenURL { u in Task { if let id = await lib.add([u]).first { reading = id } } }
+            #if SELFTEST
+            .onReceive(NotificationCenter.default.publisher(for: .init("selftest.open"))) { reading = $0.object as? Int64; if reading == nil { lib.refresh() } }
+            .onReceive(NotificationCenter.default.publisher(for: .init("selftest.window"))) { openWindow(id: "book", value: $0.object as! Int64) }
+            #endif
     }
     private var library: some View {
         NavigationSplitView {

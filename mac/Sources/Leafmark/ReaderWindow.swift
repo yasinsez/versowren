@@ -29,15 +29,33 @@ struct ReaderWindow: View {
         }
         .frame(minWidth: 420, idealWidth: 960, maxWidth: .infinity, minHeight: 420, idealHeight: 820, maxHeight: .infinity)
         .background(Color(hex: t.bg))
+        // The buttons belong to the window rather than to the page, so they are there from the start and stay while a book opens.
+        .navigationTitle(reader?.book.title ?? "")
+        .navigationSubtitle(reader.map { $0 is PagesReader ? $0.footer : $0.place } ?? "")
+        .toolbar { buttons }
         .task(id: id) { await open(nil) }
-        .onDisappear { reader?.close(); if let keys { NSEvent.removeMonitor(keys) }; keys = nil }
+        // A closed window keeps its state, so the book is let go here and opened again if the window comes back.
+        .onDisappear { reader?.close(); reader = nil; if let keys { NSEvent.removeMonitor(keys) }; keys = nil }
         .onReceive(NotificationCenter.default.publisher(for: .synced)) { _ in reader?.synced() }
         .onReceive(NotificationCenter.default.publisher(for: .words)) { _ in reader?.wordsChanged() }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in if let r = reader { r.save(); r.hasMoved = false } }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in reader?.save() }
         .onReceive(settings.objectWillChange) { _ in DispatchQueue.main.async { reader?.restyle() } }
         // The window's own colours follow the page, whatever the Mac's appearance is.
         .preferredColorScheme(t.dark ? .dark : .light)
         .onReceive(DistributedNotificationCenter.default().publisher(for: .init("AppleInterfaceThemeChangedNotification"))) { _ in DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { settings.objectWillChange.send() } }
+    }
+    @ToolbarContentBuilder private var buttons: some ToolbarContent {
+        let r = reader, marked = r?.bookmarkHere() != nil
+        ToolbarItemGroup(placement: .navigation) { if let back { Button("Library", systemImage: "chevron.left", action: back).keyboardShortcut("[").help("Back to the library (⌘[)") }; Button("Back to previous place", systemImage: "arrow.uturn.backward") { r?.back() }.disabled(r?.canGoBack != true) }
+        ToolbarItemGroup(placement: .primaryAction) {
+            Group {
+                Button(marked ? "Remove bookmark" : "Bookmark this page", systemImage: marked ? "bookmark.fill" : "bookmark") { r?.toggleBookmark() }.keyboardShortcut("d")
+                Button("Read aloud", systemImage: "headphones") { if let r { r.speaker.active ? r.speaker.stop() : r.speaker.start() } }
+                Button("Page display", systemImage: "textformat.size") { display.toggle() }.popover(isPresented: $display) { DisplayPanel(paged: r?.book.isPaged == true) }
+                Button("Search in book", systemImage: "magnifyingglass") { tab = "search"; side = true }.keyboardShortcut("f")
+                Button("Contents and notes", systemImage: "sidebar.right") { side.toggle() }.keyboardShortcut("t")
+            }.disabled(r == nil)
+        }
     }
     private var form: some View {
         VStack(spacing: 12) { Text("This PDF needs a password").font(.title2); SecureField("Password", text: $password).frame(width: 260).onSubmit { Task { await open(password) } }; Button("Open") { Task { await open(password) } }.keyboardShortcut(.defaultAction) }
@@ -48,11 +66,13 @@ struct ReaderWindow: View {
             guard let b = Library.shared.db.book(id) else { throw Failure("This book is no longer in the library.") }
             guard Library.shared.canOpen(b) else { throw Failure("Its file is missing or cannot be read. Add the same file again to continue where you stopped:\n\(b.path)") }
             let r: Reader
-            if b.isPaged { r = try await PagesReader.open(b, password: pass) } else { let (d, c) = try await Library.shared.open(b); r = WebReader(b, dir: d, content: c) }
+            // Preparing a book can take a while, and a sync may bring a newer place meanwhile.
+            if b.isPaged { r = try await PagesReader.open(b, password: pass) } else { let (d, c) = try await Library.shared.open(b); r = WebReader(Library.shared.db.book(id) ?? b, dir: d, content: c) }
+            guard !Task.isCancelled else { r.close(); return }
             #if SELFTEST
             SelfTest.reader = r
             #endif
-            locked = false; reader = r; r.save(); Library.shared.sync()
+            locked = false; reader = r; r.synced(); r.save(); Library.shared.sync()
             keys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in key(e, r) ? nil : e }
         } catch is PagesReader.Locked { locked = true } catch { self.error = error.localizedDescription }
     }
@@ -89,19 +109,7 @@ struct ReaderWindow: View {
             }
             if r.speaker.active { SpeechBar(speaker: r.speaker, more: $voice) }
         }
-        .navigationTitle(r.book.title)
-        .navigationSubtitle(r is PagesReader ? r.footer : r.place)
         .inspector(isPresented: $side) { SidePanel(reader: r, tab: $tab).inspectorColumnWidth(min: 240, ideal: 300, max: 420) }
-        .toolbar {
-            ToolbarItemGroup(placement: .navigation) { if let back { Button("Library", systemImage: "chevron.left", action: back).keyboardShortcut("[").help("Back to the library (⌘[)") }; Button("Back to previous place", systemImage: "arrow.uturn.backward") { r.back() }.disabled(!r.canGoBack) }
-            ToolbarItemGroup {
-                Button(r.bookmarkHere() == nil ? "Bookmark this page" : "Remove bookmark", systemImage: r.bookmarkHere() == nil ? "bookmark" : "bookmark.fill") { r.toggleBookmark() }.keyboardShortcut("d")
-                Button("Read aloud", systemImage: "headphones") { r.speaker.active ? r.speaker.stop() : r.speaker.start() }
-                Button("Page display", systemImage: "textformat.size") { display.toggle() }.popover(isPresented: $display) { DisplayPanel(paged: r.book.isPaged) }
-                Button("Search in book", systemImage: "magnifyingglass") { tab = "search"; side = true }.keyboardShortcut("f")
-                Button("Contents and notes", systemImage: "sidebar.right") { side.toggle() }.keyboardShortcut("t")
-            }
-        }
         .sheet(item: Binding(get: { r.editing }, set: { r.editing = $0 })) { m in MarkEditor(mark: m) { note, color in r.change { try $0.editMark(m.id, note: note, color: color) } } remove: { r.change { try $0.removeMark(m.id) } } }
     }
 }

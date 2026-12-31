@@ -85,11 +85,10 @@ private final class PicturePage: PDFPage {
         footer = "\(chapter + 1) of \(n)  ·  \(Int(progress * 100))%"
     }
     private func moved() { if !restoring, let i = visible.first, !visible.contains(chapter) { settle(i) } }
-    private func settle(_ i: Int) {
+    private func settle(_ i: Int, reading: Bool = true) {
         chapter = i; offset = 0
         describe()
-        if quiet { quiet = false } else { hasMoved = true }
-        save()
+        if reading { read() }
     }
     private var pick: DispatchWorkItem?
     private func selected() {
@@ -105,10 +104,13 @@ private final class PicturePage: PDFPage {
     }
 
     override func turn(_ d: Int) { if d > 0 { pdf.goToNextPage(nil) } else { pdf.goToPreviousPage(nil) } }
-    override func go(_ c: Int, _ o: Int) {
+    /// How far down a page is differs from screen to screen, so other devices agree on the page only.
+    override func isAt(_ b: Book) -> Bool { b.chapter == chapter }
+    override func go(_ c: Int, _ o: Int, reading: Bool = true) {
         guard let p = doc.page(at: max(0, min(doc.pageCount - 1, c))) else { return }
+        chapter = doc.index(for: p) // first, so the page change this causes is not taken for the reader's
         pdf.go(to: p)
-        settle(doc.index(for: p))
+        settle(chapter, reading: reading)
     }
     override func goProgress(_ p: Double) { go(Int((p * Double(doc.pageCount - 1)).rounded()), 0) }
     override func goToc(_ t: TocItem) { jump { go(Int(t.href) ?? 0, 0) } }
@@ -195,13 +197,13 @@ private final class PicturePage: PDFPage {
 
     // ---- reading aloud ----
 
-    override func sentences() async -> [Sentence] {
+    override func sentences() async -> (from: Int, list: [Sentence])? {
         let t = searchable?[chapter] ?? doc.page(at: chapter)?.string ?? ""
         var out: [Sentence] = []
         let flat = t.replacingOccurrences(of: "\n", with: " ")
-        flat.enumerateSubstrings(in: flat.startIndex..., options: .bySentences) { s, r, _, _ in if let s, s.contains(where: \.isLetter) { out.append(Sentence(start: r.lowerBound.utf16Offset(in: flat), text: s)) } }
+        flat.enumerateSubstrings(in: flat.startIndex..., options: .bySentences) { s, r, _, _ in if let s, s.contains(where: \.isLetter) { out.append(Sentence(start: r.lowerBound.utf16Offset(in: flat), end: r.upperBound.utf16Offset(in: flat), text: s)) } }
         if out.isEmpty && !toast_shown { toast_shown = true; show("This page has no text to read aloud") }
-        return out
+        return (0, out)
     }
     private var toast_shown = false
     override func speaking(_ s: Sentence?) {

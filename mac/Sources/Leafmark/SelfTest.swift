@@ -15,6 +15,11 @@ import WebKit
             try? await Task.sleep(for: .milliseconds(80))
         }
     } }
+    private static func tools(_ w: NSWindow) -> String {
+            guard let t = w.toolbar else { return "\(w.title): no toolbar" }
+            let seen = Set((t.visibleItems ?? []).map(ObjectIdentifier.init))
+            return "\(Int(w.frame.width)) \(w.title): " + t.items.map { i in let v = i.view, on = seen.contains(ObjectIdentifier(i)) && (v == nil || v!.window != nil && v!.frame.width > 4); return "\(i.label.isEmpty ? i.itemIdentifier.rawValue.suffix(12).description : i.label)\(on ? "" : "(HIDDEN)")" }.joined(separator: " | ")
+    }
     private static func run(_ line: String) async -> String {
         let p = line.split(separator: " ", maxSplits: 1).map(String.init), a = p.count > 1 ? p[1] : "", lib = Library.shared, r = reader
         switch p[0] {
@@ -29,7 +34,7 @@ import WebKit
         case "unpack": guard let b = lib.db.book(Int64(a) ?? 0) else { return "no book" }; do { _ = try await lib.open(b); return "ok" } catch { return error.localizedDescription }
         case "remove": if let b = lib.db.book(Int64(a) ?? 0) { lib.remove(b) }; return lib.message ?? "ok"
         case "marks": return lib.db.everyMark().map { "\($0.uid.prefix(8)) b\($0.book) k\($0.kind) ch\($0.chapter) \($0.start)-\($0.end) \($0.text.prefix(40)) | \($0.note) del\($0.deleted)" }.joined(separator: "\n")
-        case "state": guard let r else { return "no reader" }; return "\(r.book.title) ch\(r.chapter) o\(r.offset) \(String(format: "%.3f", r.progress)) [\(r.footer)] [\(r.place)] moved\(r.hasMoved) picked=\(r.picked?.text ?? "-") marks\(r.marks.count) toast=\(r.toast ?? "-") note=\(r.note?.text.prefix(60) ?? "-") speak=\(r.speaker.active)/\(r.speaker.playing)"
+        case "state": guard let r else { return "no reader" }; return "\(r.book.title) ch\(r.chapter) o\(r.offset) \(String(format: "%.3f", r.progress)) [\(r.footer)] [\(r.place)] picked=\(r.picked?.text ?? "-") marks\(r.marks.count) toast=\(r.toast ?? "-") note=\(r.note?.text.prefix(60) ?? "-") speak=\(r.speaker.active)/\(r.speaker.playing)"
         case "js": guard let w = r?.view as? WKWebView else { return "not a web page" }; do { return "\(try await w.evaluateJavaScript(a, in: nil, contentWorld: .world(name: "leafmark")) ?? "nil")" } catch { return "\((error as NSError).userInfo)" }
         // Mouse input at window points from the top left of the page: drag x y x2 y2, double x y, click x y, menu x y.
         case "drag", "double", "click", "menu":
@@ -50,6 +55,16 @@ import WebKit
         case "annotations": guard let v = r?.view as? PDFView, let d = v.document else { return "not a PDF" }; return "shown \(v.visiblePages.map { d.index(for: $0) }) " + (0..<min(5, d.pageCount)).map { "\(d.page(at: $0)!.annotations.count)" }.joined(separator: ",")
         case "forget": if let w = lib.words.first(where: { $0.word == a }) { lib.forget(w) }; return "ok"
         case "match": let q = a.components(separatedBy: "|"); return WordFinder(q[0].split(separator: ",").map { Word(id: 0, word: String($0), forms: [], meaning: "", book: 0, created: 0) }).ranges(in: q[1]).map { (q[1] as NSString).substring(with: $0) }.joined(separator: ",")
+        // The library window: open a book by id, go back with no id, or list what its toolbar really shows.
+        case "open": NotificationCenter.default.post(name: .init("selftest.open"), object: Int64(a)); return "ok"
+        case "window": NotificationCenter.default.post(name: .init("selftest.window"), object: Int64(a)); return "ok"
+        case "cmd": guard let w = NSApp.keyWindow ?? NSApp.windows.first(where: { $0.isVisible && $0.toolbar != nil }), let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber, context: nil, characters: a, charactersIgnoringModifiers: a, isARepeat: false, keyCode: 0) else { return "no window" }; return "\(w.performKeyEquivalent(with: e))"
+        case "full": NSApp.windows.first { $0.isVisible && $0.toolbar != nil }?.toggleFullScreen(nil); return "ok"
+        case "close": NSApp.windows.first { $0.isVisible && $0.toolbar != nil }?.performClose(nil); return "ok"
+        case "windows": return NSApp.windows.map { "\($0.title) \(type(of: $0)) \($0.isVisible ? "visible" : "hidden") toolbar\($0.toolbar != nil)" }.joined(separator: "\n")
+        case "quit": NSApp.terminate(nil); return "ok"
+        case "tools":
+            return NSApp.windows.filter { $0.isVisible && $0.frame.width > 300 }.map(tools).joined(separator: "\n")
         case "turn": r?.turn(Int(a) ?? 1); return "ok"
         case "go": let x = a.split(separator: " ").compactMap { Int($0) }; r?.jump { r?.go(x[0], x[1]) }; return "ok"
         case "progress": r?.goProgress(Double(a) ?? 0); return "ok"
@@ -64,6 +79,7 @@ import WebKit
         case "stop": r?.speaker.stop(); return "ok"
         case "set": let k = a.split(separator: "="); if let n = Double(k[1]) { UserDefaults.standard.set(n, forKey: String(k[0])) } else { UserDefaults.standard.set(String(k[1]), forKey: String(k[0])) }; Settings.shared.objectWillChange.send(); return "ok"
         case "size": let x = a.split(separator: " ").compactMap { Double($0) }; NSApp.windows.first { $0.isVisible }?.setContentSize(NSSize(width: x[0], height: x[1])); return "ok"
+        case "create": let x = a.split(separator: " ").map(String.init); do { try await lib.cloud.create(address: x[0], password: x[1]); return await lib.cloud.pairing } catch { return error.localizedDescription }
         case "join": do { try await lib.cloud.join(a); return "ok" } catch { return error.localizedDescription }
         case "sync": lib.sync(); try? await Task.sleep(for: .seconds(1)); return "\(lib.cloudStatus)"
         case "define": return Engine.define(a).map(\.word).joined(separator: ",")

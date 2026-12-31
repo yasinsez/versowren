@@ -8,7 +8,7 @@ actor Cloud {
     private struct Conf: Codable { var url: String, code: String; var last: Date? = nil }
     private let db: Database, confFile: URL, stateFile: URL
     private var conf: Conf?
-    private var running = false
+    private var running = false, again = false
     private let report: @Sendable (CloudStatus) -> Void
 
     init(_ db: Database, folder: URL, report: @escaping @Sendable (CloudStatus) -> Void) {
@@ -44,8 +44,17 @@ actor Cloud {
 
     /// Returns true if something in the library changed.
     @discardableResult func sync() async -> Bool {
-        guard let c = conf, !running else { return false }
+        // Something changed while a sync was under way: that one runs once more, so the change is not left behind.
+        guard !running else { again = true; return false }
         running = true; defer { running = false }
+        var changed = false
+        repeat { again = false; if await once() { changed = true } } while again
+        return changed
+    }
+    /// Syncs once more and returns when nothing is under way.
+    func finish() async { await sync(); while running { try? await Task.sleep(for: .milliseconds(30)) } }
+    private func once() async -> Bool {
+        guard let c = conf else { return false }
         report(CloudStatus(on: true, busy: true, last: c.last))
         do {
             let changed = try await exchange(c)

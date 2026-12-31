@@ -43,7 +43,8 @@ abstract class ReadView(val book: Book, val scope: CoroutineScope) {
     protected val history = ArrayDeque<Pair<Int, Int>>()
 
     abstract fun turn(d: Int)
-    abstract fun go(chapter: Int, offset: Int)
+    /** [reading] is false when a sync moves the page, which must not count as reading. */
+    abstract fun go(chapter: Int, offset: Int, reading: Boolean = true)
     abstract fun goProgress(p: Float)
     abstract fun goToc(t: TocItem)
     abstract fun goHit(h: Hit, query: String)
@@ -73,27 +74,32 @@ abstract class ReadView(val book: Book, val scope: CoroutineScope) {
         if (lastTick != 0L) { val d = (now - lastTick) / 1000; if (d in 0..180) { seconds += d; if (d >= 2 && advanced in 1..6000) chars += advanced } }
         lastTick = now
     }
-    fun resumed() { lastTick = System.currentTimeMillis() }
-    /** True once the reader has turned a page since the book was opened or brought back. */
-    protected var hasMoved = false
-    /** Where the book was put without the reader turning a page. */
-    protected var home = book.chapter to book.offset
-    /** Set while the page is being moved by a sync, which must not count as reading. */
-    protected var quiet = false
-    fun save() = lib.savePosition(book.id, chapter, offset, progress, hasMoved)
-    fun paused(): kotlinx.coroutines.Job { tick(0); lib.logSession(book.id, seconds, chars); seconds = 0; chars = 0; lastTick = 0; return save().also { hasMoved = false } }
+    private var shown = false
+    fun resumed() { lastTick = System.currentTimeMillis(); shown = true }
+    /** When the place shown here was reached, on this device or another. */
+    private var known = book.moved
+    /** Notes that the book was opened, without claiming that its place was read just now. */
+    fun save() = lib.savePosition(book.id, chapter, offset, progress, 0)
+    /** The reader or the voice has moved to the current place. */
+    protected fun read() {
+        // Always later than the place it follows, even if the other device's clock runs ahead.
+        known = maxOf(System.currentTimeMillis(), known + 1)
+        // Page turns that arrive after the screen was left are sent at once; the system may soon stop the app.
+        lib.savePosition(book.id, chapter, offset, progress, known)
+        lib.cloudSoon(if (shown || Speaker.playing) 15_000 else 300)
+    }
+    fun paused(): kotlinx.coroutines.Job { shown = false; tick(0); lib.logSession(book.id, seconds, chars); seconds = 0; chars = 0; lastTick = 0; return save() }
 
     /** Take over a newer place or newer notes that a sync brought in while this book was open. */
     fun synced(b: Book): Boolean {
         loadMarks()
-        if (hasMoved || b.moved <= known || (b.chapter == chapter && b.offset == offset)) return false
+        if (b.moved <= known) return false
         known = b.moved
-        home = b.chapter to b.offset
-        quiet = true
-        jump { go(b.chapter, b.offset) }
+        if (isAt(b)) return false
+        jump { go(b.chapter, b.offset, false) }
         return true
     }
-    private var known = book.moved
+    protected open fun isAt(b: Book) = b.chapter == chapter && b.offset == offset
 }
 
 fun duration(minutes: Int) = if (minutes >= 60) "${minutes / 60} h ${minutes % 60} min" else "$minutes min"

@@ -9,7 +9,7 @@ import WebKit
     private static let world = WKContentWorld.world(name: "leafmark")
     private let dir: URL, content: Content, web: PageView
     private var before = [0], total = 1
-    private var loaded = -1, ready = false, target = "0", chapterLength = 0, pageEnd = 0, pendingFraction = -1.0
+    private var loaded = -1, ready = false, arriving = false, begun = false, target = "0", chapterLength = 0, pageTop = 0, pageEnd = 0, pendingFraction = -1.0
     private var laidOut = CGSize.zero, started = false
     private var waiting: [CheckedContinuation<Void, Never>] = []
 
@@ -53,14 +53,16 @@ import WebKit
 
     private func resized() {
         guard web.bounds.width > 50, web.bounds.height > 50 else { return }
-        if !started { started = true; load(chapter, "\(offset)"); return }
+        if !started { started = true; load(chapter, "\(offset)", reading: false); return }
         NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(settle), object: nil)
         perform(#selector(settle), with: nil, afterDelay: 0.12)
     }
-    @objc private func settle() { if ready && laidOut != web.bounds.size { quiet = true; restyle() } }
+    @objc private func settle() { if ready && laidOut != web.bounds.size { restyle() } }
 
-    private func load(_ ch: Int, _ at: String) {
-        chapter = ch; loaded = ch; target = at; ready = false; picked = nil
+    /// `reading`: the reader or the voice asked for this chapter, so arriving there counts as reading.
+    private func load(_ ch: Int, _ at: String, reading: Bool = true) {
+        // `begun` turns true once the script runs in the new page; anything heard before that is from the old one.
+        chapter = ch; loaded = ch; target = at; arriving = reading; begun = false; ready = false; picked = nil
         guard let p = content.chapters[ch].href.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed), let u = URL(string: "\(Self.origin)/b/\(p)") else { return }
         web.load(URLRequest(url: u))
     }
@@ -93,9 +95,9 @@ import WebKit
             const d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY; sum += d; if (now > held && Math.abs(sum) > 30) { LM.turn(sum > 0 ? 1 : -1); sum = 0; held = now + 450; } }, { passive: false }); })();
         """
     }()
-    func webView(_ w: WKWebView, didFinish n: WKNavigation!) { if loaded == chapter { js(Self.script + ";LM_PAGED=\(Settings.shared.mode == "paged");LM.init(\(style()),\(target),\(marksJson()));") } }
+    func webView(_ w: WKWebView, didFinish n: WKNavigation!) { if loaded == chapter { begun = true; js(Self.script + ";LM_PAGED=\(Settings.shared.mode == "paged");LM.init(\(style()),\(target),\(marksJson()));") } }
     func webView(_ w: WKWebView, decidePolicyFor a: WKNavigationAction) async -> WKNavigationActionPolicy { a.navigationType == .other && a.request.url?.absoluteString.hasPrefix(Self.origin + "/b/") == true ? .allow : .cancel }
-    func webViewWebContentProcessDidTerminate(_ w: WKWebView) { load(chapter, "\(offset)") }
+    func webViewWebContentProcessDidTerminate(_ w: WKWebView) { load(chapter, "\(offset)", reading: false) }
 
     override func restyle() { if ready { js("LM_PAGED=\(Settings.shared.mode == "paged");LM.style(\(style()))") } }
     override func marksChanged() { if ready { js("LM.marks(\(marksJson()))") } }
@@ -121,10 +123,10 @@ import WebKit
     override func turn(_ d: Int) { if ready { js("LM.turn(\(d))") } }
     private func edge(_ d: Int) {
         let n = chapter + d
-        guard content.chapters.indices.contains(n) else { if d > 0 { progress = 1; footer = "The end"; hasMoved = true; save() }; return }
+        guard content.chapters.indices.contains(n) else { if d > 0 { progress = 1; footer = "The end"; read() }; return }
         load(n, d < 0 ? "-1" : "0")
     }
-    override func go(_ c: Int, _ o: Int) { let c = max(0, min(content.chapters.count - 1, c)); if c == chapter && ready { js("LM.goto(\(o))") } else { load(c, "\(o)") } }
+    override func go(_ c: Int, _ o: Int, reading: Bool = true) { let c = max(0, min(content.chapters.count - 1, c)); if c == chapter && ready { js("LM.goto(\(o),\(reading))") } else { load(c, "\(o)", reading: reading) } }
     override func goProgress(_ p: Double) {
         let want = Int(p * Double(total)), c = max(0, min(content.chapters.count - 1, (before.lastIndex { $0 <= want } ?? 0))), n = content.chapters[c].chars
         pendingFraction = n > 0 ? max(0, min(1, Double(want - before[c]) / Double(n))) : 0
@@ -141,9 +143,9 @@ import WebKit
     override func tocIndex() -> Int? { toc.lastIndex { (index($0.href) ?? 0) <= chapter } }
     override func find(_ q: String) async -> [Hit] { let d = dir.path; return await Task.detached { (try? Engine.call(["op": "search", "dir": d, "query": q])) ?? [] }.value }
 
-    override func bookmarkHere() -> Mark? { marks.first { $0.kind == 0 && $0.chapter == chapter && $0.start >= offset && $0.start <= max(offset, pageEnd) } }
+    override func bookmarkHere() -> Mark? { marks.first { $0.kind == 0 && $0.chapter == chapter && $0.start >= pageTop && $0.start <= max(pageTop, pageEnd) } }
     override func addBookmark() {
-        let (c, o) = (chapter, offset)
+        let (c, o) = (chapter, pageTop)
         web.evaluateJavaScript("LM.snippet()", in: nil, in: Self.world) { r in let t = (try? r.get()) as? String ?? ""; self.change { try $0.addMark(self.book.id, kind: 0, chapter: c, start: o, end: o, text: t) } }
     }
     func followNote() { if let l = note?.link { note = nil; jump { follow(l) } } }
@@ -151,18 +153,22 @@ import WebKit
 
     // ---- reading aloud ----
 
-    override func sentences() async -> [Sentence] {
-        let s = await withCheckedContinuation { k in web.evaluateJavaScript("LM.sentences()", in: nil, in: Self.world) { k.resume(returning: (try? $0.get()) as? String ?? "[]") } }
-        return ((try? JSONSerialization.jsonObject(with: Data(s.utf8))) as? [[Any]] ?? []).compactMap { a in a.count == 3 ? Sentence(start: a[0] as? Int ?? 0, text: a[2] as? String ?? "") : nil }
+    override func sentences() async -> (from: Int, list: [Sentence])? {
+        // A page that is still opening would look empty, and the voice would skip its chapter.
+        if !ready && !closed { await withCheckedContinuation { waiting.append($0) } }
+        let s = await withCheckedContinuation { k in web.evaluateJavaScript("LM.speech()", in: nil, in: Self.world) { k.resume(returning: (try? $0.get()) as? String ?? "") } }
+        guard !closed, let o = (try? JSONSerialization.jsonObject(with: Data(s.utf8))) as? [String: Any], let l = o["list"] as? [[Any]] else { return nil }
+        return (o["from"] as? Int ?? 0, l.compactMap { a in a.count == 3 ? Sentence(start: a[0] as? Int ?? 0, end: a[1] as? Int ?? 0, text: a[2] as? String ?? "") : nil })
     }
-    override func speaking(_ s: Sentence?) { if ready { js(s.map { "LM.speakAt(\($0.start),\($0.start + $0.text.utf16.count))" } ?? "LM.speakAt(-1,-1)") } }
+    override func speaking(_ s: Sentence?) { if ready { js(s.map { "LM.speakAt(\($0.start),\($0.end))" } ?? "LM.speakAt(-1,-1)") } }
     override func spoke(_ s: Sentence, _ k: Int) { if ready { js("LM.follow(\(s.start),\(k))") } }
     override func advance() async -> Bool {
         guard chapter + 1 < content.chapters.count else { return false }
         await withCheckedContinuation { waiting.append($0); load(chapter + 1, "0") }
         return true
     }
-    override func close() { waiting.forEach { $0.resume() }; waiting = []; super.close(); web.configuration.userContentController.removeAllScriptMessageHandlers(); web.stopLoading() }
+    private var closed = false
+    override func close() { closed = true; waiting.forEach { $0.resume() }; waiting = []; super.close(); web.configuration.userContentController.removeAllScriptMessageHandlers(); web.stopLoading() }
 
     /// Messages from reader.js.
     func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {
@@ -171,20 +177,22 @@ import WebKit
         func s(_ i: Int) -> String { a.indices.contains(i) ? a[i] as? String ?? "" : "" }
         switch name {
         case "ready":
-            ready = true; quiet = false
-            if laidOut != web.bounds.size { quiet = true; restyle() }
-            if pendingFraction >= 0 { applyFraction() }
+            ready = true
+            if laidOut != web.bounds.size { restyle() }
+            if pendingFraction >= 0 { applyFraction() } else if arriving { read() }
+            arriving = false
             marksChanged(); wordsChanged()
             waiting.forEach { $0.resume() }; waiting = []
         case "position":
-            let page = Int(n(2)), pages = max(1, Int(n(3))), len = Int(n(4)), end = n(5) != 0
-            offset = Int(n(1)); chapterLength = len
-            pageEnd = page + 1 >= pages ? len : offset + len / pages * 3 / 4
+            guard begun else { return }
+            let page = Int(n(3)), pages = max(1, Int(n(4))), len = Int(n(5)), end = n(6) != 0
+            offset = Int(n(1)); pageTop = Int(n(2)); chapterLength = len
+            pageEnd = page + 1 >= pages ? len : pageTop + len / pages * 3 / 4
             let ch = content.chapters[chapter].chars, within = end ? ch : len > 0 ? offset * ch / len : 0
             progress = end && chapter == content.chapters.count - 1 ? 1 : max(0, min(0.999, Double(before[chapter] + within) / Double(total)))
             place = tocIndex().map { toc[$0].title } ?? ""
             footer = "\(page + 1) of \(pages)  ·  \(String(format: "%.1f", progress * 100))%"
-            if ready { if quiet { quiet = false } else { hasMoved = true }; save() }
+            if ready && n(7) != 0 { read() }
         case "edge": edge(Int(n(1)))
         case "tap": if picked != nil { clearSelection() } else if n(1) < 0.25 { turn(-1) } else if n(1) > 0.75 { turn(1) }
         case "mark": editing = marks.first { $0.id == Int64(n(1)) }

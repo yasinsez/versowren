@@ -6,6 +6,7 @@ import android.graphics.RectF
 import android.util.LruCache
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
@@ -73,24 +74,31 @@ class PagesView(private val ctx: Context, book: Book, scope: CoroutineScope, val
     }
     suspend fun box(i: Int): RectF = boxes[i] ?: withContext(Dispatchers.IO) { (doc.render(i, 240)?.let(::contentBox) ?: RectF(0f, 0f, 1f, 1f)).also { boxes[i] = it } }
 
-    fun moved(page: Int, off: Int, save: Boolean = true) {
+    /** Set by a touch or a page turn. Without it the list only moved because pages were measured or the screen turned. */
+    var touched = false
+    /** The list or pager came to rest somewhere. */
+    fun settled(page: Int, off: Int) { if (touched && (page != chapter || off != offset)) moved(page, off) }
+    private fun moved(page: Int, off: Int, reading: Boolean = true) {
         tick(0)
         chapter = page
         offset = off
         progress = if (doc.count <= 1) 1f else page.toFloat() / (doc.count - 1)
         place = toc.getOrNull(tocIndex())?.title.orEmpty()
         footer = "${page + 1} / ${doc.count}   ·   ${(progress * 100).toInt()}%"
-        if (save) { if (page to off != home) hasMoved = true; save() }
+        if (reading) read()
     }
 
     override fun turn(d: Int) {
+        touched = true
         scope.launch {
             val p = pager
             if (prefs.pagedMode == "scroll") list.scrollBy(d * list.layoutInfo.viewportSize.height * .9f / scale)
             else if (p != null) { val t = (p.currentPage + if (prefs.mangaOrder) d else d).coerceIn(0, p.pageCount - 1); if (prefs.animate) p.animateScrollToPage(t) else p.scrollToPage(t) }
         }
     }
-    override fun go(chapter: Int, offset: Int) { val c = chapter.coerceIn(0, doc.count - 1); scope.launch { list.scrollToItem(c, offset); pager?.scrollToPage(c / spread); moved(c, offset) } }
+    override fun go(chapter: Int, offset: Int, reading: Boolean) { val c = chapter.coerceIn(0, doc.count - 1); touched = false; moved(c, offset, reading); scope.launch { list.scrollToItem(c, offset); pager?.scrollToPage(c / spread) } }
+    // How far down a page is differs from screen to screen, so other devices agree on the page only.
+    override fun isAt(b: Book) = b.chapter == chapter
     override fun goProgress(p: Float) = go((p * (doc.count - 1) + .5f).toInt(), 0)
     override fun goToc(t: TocItem) = jump { go(t.href.toIntOrNull() ?: 0, 0) }
     override fun goHit(h: Hit, query: String) = jump { go(h.chapter, 0) }
@@ -193,11 +201,12 @@ fun PagesSurface(v: PagesView, dark: Boolean) {
         if (scroll) {
             val gap = with(LocalDensity.current) { 6.dp }
             LazyColumn(layer, v.list, verticalArrangement = Arrangement.spacedBy(gap)) { items(v.doc.count) { PageImage(v, it, size.width, null, sharp, filter) } }
+            LaunchedEffect(v.list) { v.list.interactionSource.interactions.collect { if (it is DragInteraction.Start) v.touched = true } }
             LaunchedEffect(v.list) { snapshotFlow { v.list.firstVisibleItemIndex to v.list.firstVisibleItemScrollOffset }.distinctUntilChanged().collect { (i, o) ->
                 delay(120)
                 val last = !v.list.canScrollForward
-                v.moved(if (last) v.doc.count - 1 else i, if (last) 0 else o) } }
-            LaunchedEffect(v.auto) { while (v.auto) { v.list.scrollBy(v.prefs.autoSpeed * .8f); delay(16); if (!v.list.canScrollForward) v.auto = false } }
+                v.settled(if (last) v.doc.count - 1 else i, if (last) 0 else o) } }
+            LaunchedEffect(v.auto) { if (v.auto) v.touched = true; while (v.auto) { v.list.scrollBy(v.prefs.autoSpeed * .8f); delay(16); if (!v.list.canScrollForward) v.auto = false } }
         } else {
             val spread = if (size.width > size.height && v.prefs.twoColumns) 2 else 1
             val state = remember(spread) { PagerState(v.chapter / spread) { (v.doc.count + spread - 1) / spread } }
@@ -208,7 +217,8 @@ fun PagesSurface(v: PagesView, dark: Boolean) {
                     order.forEach { PageImage(v, it, size.width / spread, size.height, sharp, filter) }
                 }
             }
-            LaunchedEffect(state) { snapshotFlow { state.settledPage }.collect { v.scale = 1f; v.pan = Offset.Zero; v.moved((it * spread).coerceAtMost(v.doc.count - 1), 0) } }
+            LaunchedEffect(state) { state.interactionSource.interactions.collect { if (it is DragInteraction.Start) v.touched = true } }
+            LaunchedEffect(state) { snapshotFlow { state.settledPage }.collect { v.scale = 1f; v.pan = Offset.Zero; v.settled((it * spread).coerceAtMost(v.doc.count - 1), 0) } }
             LaunchedEffect(v.auto) { while (v.auto) { delay(60_000L / (v.prefs.autoSpeed + 1)); if (!state.canScrollForward) v.auto = false else v.turn(1) } }
         }
     }

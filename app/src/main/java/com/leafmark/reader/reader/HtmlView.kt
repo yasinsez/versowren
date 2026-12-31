@@ -14,6 +14,9 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 import com.leafmark.reader.core.Book
 import com.leafmark.reader.core.Content
 import com.leafmark.reader.core.Engine
@@ -53,6 +56,10 @@ class HtmlView(private val ctx: Context, book: Book, scope: CoroutineScope, priv
     private var speed = 1100
     private var loaded = -1
     private var pageReady = false
+    /** Set once the script runs in the page last asked for; anything heard before that is from the page being left. */
+    private var begun = false
+    /** The chapter being opened was asked for by the reader or the voice, so arriving there counts as reading. */
+    private var arriving = false
     private var lastPlace = -1
     private var speakNext = false
     var failed: (String) -> Unit = {}
@@ -77,7 +84,7 @@ class HtmlView(private val ctx: Context, book: Book, scope: CoroutineScope, priv
         scope.launch { speed = withContext(Dispatchers.IO) { lib.db.speed(book.id) } }
         loadMarks()
     }
-    fun start() { if (loaded < 0) load(chapter, offset) }
+    fun start() { if (loaded < 0) load(chapter, offset, false) }
 
     private fun chapterOf(href: String): Int { val p = href.substringBefore('#'); return content.chapters.indexOfFirst { it.href == p }.let { if (it >= 0) it else content.chapters.indexOfFirst { c -> c.href.equals(p, true) } } }
     private fun blocked() = WebResourceResponse("text/plain", "utf-8", 404, "Not found", emptyMap(), ByteArrayInputStream(ByteArray(0)))
@@ -100,10 +107,12 @@ class HtmlView(private val ctx: Context, book: Book, scope: CoroutineScope, priv
     // ---- page setup ----
 
     private var target: Any = 0
-    private fun load(ch: Int, at: Any) {
+    private fun load(ch: Int, at: Any, reading: Boolean = true) {
         chapter = ch
         loaded = ch
         target = at
+        arriving = reading
+        begun = false
         pageReady = false
         clearSelection()
         val c = theme()
@@ -140,6 +149,7 @@ class HtmlView(private val ctx: Context, book: Book, scope: CoroutineScope, priv
     private fun begin() {
         if (web.width == 0) { web.post { begin() }; return }
         val script = ctx.assets.open("reader.js").use { it.readBytes().decodeToString() }
+        begun = true
         js(fontCss() + script + ";LM.init(${style()},${target},${marksJson()});")
     }
     override fun restyle() { web.setBackgroundColor(theme().bg); if (pageReady) js(fontCss() + "LM.style(${style()})") }
@@ -152,10 +162,10 @@ class HtmlView(private val ctx: Context, book: Book, scope: CoroutineScope, priv
     override fun turn(d: Int) { if (pageReady) js("LM.turn($d)") }
     private fun edge(d: Int) {
         val n = chapter + d
-        if (n !in content.chapters.indices) { if (d > 0) { progress = 1f; footer = "The end"; hasMoved = true; save() }; return }
+        if (n !in content.chapters.indices) { if (d > 0) { progress = 1f; footer = "The end"; read() }; return }
         load(n, if (d < 0) -1 else 0)
     }
-    override fun go(chapter: Int, offset: Int) { val c = chapter.coerceIn(content.chapters.indices); if (c == this.chapter && pageReady) js("LM.goto($offset)") else load(c, offset) }
+    override fun go(chapter: Int, offset: Int, reading: Boolean) { val c = chapter.coerceIn(content.chapters.indices); if (c == this.chapter && pageReady) js("LM.goto($offset,$reading)") else load(c, offset, reading) }
     override fun goProgress(p: Float) {
         val want = (p * total).toInt()
         val c = before.indexOfLast { it <= want }.coerceIn(content.chapters.indices)
@@ -177,9 +187,11 @@ class HtmlView(private val ctx: Context, book: Book, scope: CoroutineScope, priv
     override fun tocIndex() = toc.indexOfLast { chapterOf(it.href) <= chapter }
     override suspend fun search(q: String) = withContext(Dispatchers.IO) { Engine.search(dir.path, q) }
 
+    // The letters on the page shown; the place being read is among them.
+    private var pageTop by mutableIntStateOf(offset)
     private var pageEnd = 0
-    override fun bookmarkHere() = marks.firstOrNull { it.kind == 0 && it.chapter == chapter && it.start in offset..maxOf(offset, pageEnd) }
-    override fun addBookmark() = js("LM.snippet()") { s -> val t = runCatching { JSONArray("[$s]").getString(0) }.getOrDefault(""); val (c, o) = chapter to offset; change { addMark(book.id, 0, c, o, o, t, 0) } }
+    override fun bookmarkHere() = marks.firstOrNull { it.kind == 0 && it.chapter == chapter && it.start in pageTop..maxOf(pageTop, pageEnd) }
+    override fun addBookmark() = js("LM.snippet()") { s -> val t = runCatching { JSONArray("[$s]").getString(0) }.getOrDefault(""); val (c, o) = chapter to pageTop; change { addMark(book.id, 0, c, o, o, t, 0) } }
 
     fun followNote(n: Note) { note = null; jump { val u = Uri.parse(n.link); open(u.path.orEmpty().removePrefix("/b/") + (u.fragment?.let { "#$it" } ?: "")) } }
 
@@ -189,9 +201,13 @@ class HtmlView(private val ctx: Context, book: Book, scope: CoroutineScope, priv
     override val subtitle get() = place.ifEmpty { book.author }
     override val language get() = book.language
     override val reopen get() = ReaderActivity.intent(ctx, book.id)
-    override fun speak() = js("LM.sentences()") { s ->
-        val list = runCatching { val a = JSONArray(JSONArray("[$s]").getString(0)); (0 until a.length()).map { a.getJSONArray(it).let { x -> Sentence(x.getInt(0), x.getInt(1), x.getString(2)) } } }.getOrDefault(emptyList())
-        Speaker.play(ctx, this, list, offset)
+    override fun speak() {
+        if (!pageReady) { speakNext = true; return } // an empty page would be taken for one that is already read
+        js("LM.speech()") { s ->
+            val o = runCatching { JSONObject(JSONArray("[$s]").getString(0)) }.getOrNull() ?: return@js
+            val a = o.getJSONArray("list")
+            Speaker.play(ctx, this, (0 until a.length()).map { a.getJSONArray(it).let { x -> Sentence(x.getInt(0), x.getInt(1), x.getString(2)) } }, o.getInt("from"))
+        }
     }
     override fun highlight(s: Int, e: Int) { if (pageReady) js("LM.speakAt($s,$e)") }
     override fun word(s: Int, k: Int) { if (pageReady) js("LM.follow($s,$k)") }
@@ -202,11 +218,13 @@ class HtmlView(private val ctx: Context, book: Book, scope: CoroutineScope, priv
     /** Called by reader.js on a WebView thread. */
     private inner class Host {
         private fun ui(f: () -> Unit) { web.post { f() } }
-        @JavascriptInterface fun ready() = ui { pageReady = true; quiet = false; if (laidOut != web.width to web.height) restyle(); if (pendingFraction >= 0) applyFraction(); marksChanged(); if (auto) autoScroll(true); if (speakNext) { speakNext = false; speak() } }
-        @JavascriptInterface fun position(o: Int, page: Int, pages: Int, len: Int, end: Boolean) = ui {
+        @JavascriptInterface fun ready() = ui { pageReady = true; if (laidOut != web.width to web.height) restyle(); if (pendingFraction >= 0) applyFraction() else if (arriving) read(); arriving = false; marksChanged(); if (auto) autoScroll(true); if (speakNext) { speakNext = false; speak() } }
+        @JavascriptInterface fun position(o: Int, top: Int, page: Int, pages: Int, len: Int, end: Boolean, moved: Boolean) = ui {
+            if (!begun) return@ui
             chapterLength = len
             offset = o
-            pageEnd = if (page + 1 >= pages) len else o + (len / pages.coerceAtLeast(1)) * 3 / 4
+            pageEnd = if (page + 1 >= pages) len else top + (len / pages.coerceAtLeast(1)) * 3 / 4
+            pageTop = top
             val ch = content.chapters[chapter].chars
             val within = if (end) ch else if (len > 0) (o.toLong() * ch / len).toInt() else 0
             val now = before[chapter] + within
@@ -215,7 +233,7 @@ class HtmlView(private val ctx: Context, book: Book, scope: CoroutineScope, priv
             lastPlace = now
             place = toc.getOrNull(tocIndex())?.title.orEmpty()
             footer = "${page + 1} / $pages   ·   ${"%.1f".format(progress * 100)}%   ·   ${duration(((before[chapter + 1] - now).coerceAtLeast(0) / speed) + 1)} left in chapter"
-            if (pageReady) { if (quiet) quiet = false else hasMoved = true; save() }
+            if (pageReady && moved) read()
         }
         @JavascriptInterface fun edge(d: Int) = ui { this@HtmlView.edge(d) }
         @JavascriptInterface fun tap(x: Float, y: Float) = ui { if (selection != null) clearSelection() else when (zone(prefs.tapZones, x, y, menu)) { 0 -> menu = !menu; else -> turn(zone(prefs.tapZones, x, y, menu)) } }

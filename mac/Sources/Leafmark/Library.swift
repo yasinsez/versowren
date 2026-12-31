@@ -85,6 +85,13 @@ final class Settings: ObservableObject {
         }
     }
 
+    @ObservationIgnored private var placed: Task<Void, Never>?
+    /// Sends a new place within 15 seconds, however often it changes until then: a voice moves it with every sentence.
+    private func syncPlace() {
+        guard placed == nil else { return }
+        placed = Task { try? await Task.sleep(for: .seconds(15)); placed = nil; sync() }
+    }
+
     // ---- adding books ----
 
     @discardableResult func add(_ urls: [URL], quiet: Bool = false) async -> [Int64] {
@@ -197,11 +204,12 @@ final class Settings: ObservableObject {
         }.value
     }
 
-    func savePosition(_ id: Int64, _ chapter: Int, _ offset: Int, _ progress: Double, moved: Bool) {
+    /// `at` is when the reader got there, or 0 if the book was only opened.
+    func savePosition(_ id: Int64, _ chapter: Int, _ offset: Int, _ progress: Double, at: Int64) {
         guard let b = db.book(id) else { return }
         let status = progress >= 0.995 || b.status == Status.done ? Status.done : Status.reading
         // Only real reading counts as moving; see Library.kt.
-        if moved && (b.chapter != chapter || b.offset != offset || b.progress != progress) { try? db.set(id, ["chapter": chapter, "pos": offset, "progress": progress, "opened": nowMs(), "moved": nowMs(), "status": status]); sync(after: 10) }
+        if at > b.moved && (b.chapter != chapter || b.offset != offset || b.progress != progress) { try? db.set(id, ["chapter": chapter, "pos": offset, "progress": progress, "opened": nowMs(), "moved": at, "status": status]); syncPlace() }
         else { try? db.set(id, ["opened": nowMs(), "status": status]) }
         if let i = books.firstIndex(where: { $0.id == id }), let n = db.book(id) { books[i] = n }
     }

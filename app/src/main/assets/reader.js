@@ -3,6 +3,8 @@
 window.LM = (() => {
   const doc = document, root = doc.documentElement, body = doc.body;
   let S = {}, W = 0, H = 0, page = 0, pages = 1, nodes = [], total = 0, rtl = false, marks = [], anchor = 0, ready = false, auto = 0;
+  // The place being read: the letter the reader or the voice last went to. A new layout shows it again but never changes it.
+  let here = 0;
 
   function index() {
     nodes = []; total = 0;
@@ -89,7 +91,7 @@ window.LM = (() => {
   }
 
   function layout(keep) {
-    ready = false;
+    ready = false; clearTimeout(timer); timer = 0;
     W = S.width; H = S.height; // innerHeight is unreliable here: it changes with overflow zoom
     let st = doc.getElementById('lm-style');
     if (!st) { st = doc.createElement('style'); st.id = 'lm-style'; (doc.head || root).appendChild(st); }
@@ -106,29 +108,33 @@ window.LM = (() => {
   }
   // Measuring must not see a half-finished page animation.
   function settle() { body.style.transition = 'none'; void body.offsetWidth; }
-  function report() {
+  // `to` is the letter gone to, if it is known more exactly than by the top of the page; `moved` tells reading from a new layout.
+  function report(moved = true, to = -1) {
+    clearTimeout(timer); timer = 0;
     if (!ready) return;
     settle();
     anchor = page === 0 && S.paged || !S.paged && scrollY < 5 ? 0 : firstVisible();
+    if (moved || to >= 0) here = Math.min(to >= 0 ? to : anchor, total);
     let p = page, n = pages;
     if (!S.paged) { n = Math.max(1, Math.round(root.scrollHeight / H)); p = Math.min(n - 1, Math.round(scrollY / H)); }
     const end = S.paged ? page >= pages - 1 : scrollY + H >= root.scrollHeight - 4;
-    Host.position(anchor, p, n, total, end);
+    Host.position(here, anchor, p, n, total, end, moved);
   }
-  let timer = 0;
+  let timer = 0, put = -1, sized = 0;
   const later = ms => { clearTimeout(timer); timer = setTimeout(report, ms); };
 
-  function goto(o, tell = true) {
-    if (o < 0) { if (S.paged) { page = pages - 1; show(false); } else scrollTo(0, root.scrollHeight); return report(); }
+  function goto(o, moved = true) {
+    if (o < 0) { if (S.paged) { page = pages - 1; show(false); } else scroll(root.scrollHeight); return report(true); }
     if (S.paged) { settle(); const k = o <= 0 ? 0 : key(o); page = Math.min(pages - 1, k === null ? pages - 1 : k); show(false); }
-    else { const k = o <= 0 ? null : key(o); scrollTo(0, k === null ? 0 : k - S.top - S.line * 20); }
-    report();
+    else { const k = o <= 0 ? null : key(o); scroll(k === null ? 0 : k - S.top - S.line * 20); }
+    report(moved, o);
   }
+  function scroll(y) { scrollTo(0, y); put = scrollY; } // a scroll made here is not the reader's
   function gotoId(id) {
     const e = doc.getElementById(id) || doc.getElementsByName(id)[0];
     if (!e) return goto(0);
     if (S.paged) { settle(); let r = e.getClientRects()[0] || (e.nextElementSibling || e.parentElement).getBoundingClientRect(); page = Math.min(pages - 1, pageAt((rtl ? r.right : r.left) + 1)); show(false); }
-    else scrollTo(0, e.getBoundingClientRect().top + scrollY - S.top);
+    else scroll(e.getBoundingClientRect().top + scrollY - S.top);
     report();
   }
   function turn(d) {
@@ -155,7 +161,7 @@ window.LM = (() => {
     if (s < 0) return hl('tts', []);
     const r = range(s, e); hl('tts', r ? [r] : []);
     settle();
-    if (!visible(s)) goto(s);
+    if (visible(s)) report(true, s); else goto(s);
     following = true;
   }
   // The voice has reached letter k of the sentence at s: turn the page when that word is on the next one.
@@ -200,6 +206,20 @@ window.LM = (() => {
     return out;
   }
 
+  // What to read aloud from the place being read. A sentence that began on the page before is read from the top of this page,
+  // because going back to its first word would turn the page back.
+  function speech() {
+    if (timer) report();
+    const list = sentences(); let from = here;
+    const i = list.findIndex(x => x[0] < from && x[1] > from);
+    if (i >= 0) {
+      const [a, b] = list[i], w = text(a, b), letter = /[\p{L}\p{N}\u00ad]/u;
+      if (letter.test(w[from - a - 1]) && letter.test(w[from - a])) { const k = w.slice(from - a, from - a + 40).search(/\s/); if (k > 0) from += k + 1; } // not from the middle of a word
+      if (from < b) list.splice(i, 1, ...[[a, from], [from, b]].map(([s, e]) => [s, e, w.slice(s - a, e - a).replace(/\s/g, ' ').replace(/\u00ad/g, '')]).filter(x => /[\p{L}\p{N}]/u.test(x[2])));
+    }
+    return { from, list };
+  }
+
   // The chapter's text, block by block, with where each block starts.
   function blocks() {
     const out = []; let prev = null;
@@ -230,7 +250,10 @@ window.LM = (() => {
     else if (S.paged && dy > 90 && Math.abs(dx) < 50) Host.pull();
     else if (!S.paged && Math.abs(dy) > 60) { if (dy < 0 && scrollY + H >= root.scrollHeight - 4) Host.edge(1); else if (dy > 0 && scrollY < 2) Host.edge(-1); }
   }, { passive: true });
-  addEventListener('scroll', () => { if (S.paged) { if (scrollX || scrollY) scrollTo(0, 0); } else later(150); }, { passive: true });
+  addEventListener('scroll', () => { if (S.paged) { if (scrollX || scrollY) scrollTo(0, 0); return; }
+    if (Math.abs(scrollY - put) < 2 || Date.now() - sized < 300) return; // moved by a new layout or by resizing
+    put = -1; later(150); }, { passive: true });
+  addEventListener('resize', () => { sized = Date.now(); });
 
   function noteText(el) {
     let e = el;
@@ -283,14 +306,14 @@ window.LM = (() => {
       doc.querySelectorAll('meta[name=viewport]').forEach(e => e.remove());
       const vp = doc.createElement('meta'); vp.name = 'viewport'; vp.content = 'width=device-width,initial-scale=1,minimum-scale=1,maximum-scale=1'; (doc.head || root).appendChild(vp);
       if (S.lang && !root.lang) root.lang = S.lang;
-      const go = () => { layout(typeof pos === 'number' ? pos : 0); setMarks(m); if (pos && pos.id) gotoId(pos.id); if (pos && pos.find) find(pos.find, pos.nth); Host.ready(); };
+      const go = () => { here = typeof pos === 'number' ? pos : 0; layout(here); setMarks(m); if (pos && pos.id) gotoId(pos.id); if (pos && pos.find) find(pos.find, pos.nth); Host.ready(); };
       const imgs = [...doc.images].filter(i => !i.complete).map(i => new Promise(r => { i.onload = i.onerror = r; }));
       Promise.race([Promise.all([...imgs, doc.fonts ? doc.fonts.ready : 0]), new Promise(r => setTimeout(r, 900))]).then(go);
     },
-    style(s) { const k = anchor; S = s; layout(k); setMarks(marks); if (doc.fonts) doc.fonts.ready.then(() => { if (ready) layout(k); }); },
-    marks: setMarks, goto, gotoId, turn, find, speakAt, follow, clearSel, sentences: () => JSON.stringify(sentences()), blocks: () => JSON.stringify(blocks()),
+    style(s) { if (timer) report(); S = s; layout(here); setMarks(marks); if (doc.fonts) doc.fonts.ready.then(() => { if (ready) layout(here); }); },
+    marks: setMarks, goto, gotoId, turn, find, speakAt, follow, clearSel, sentences: () => JSON.stringify(sentences()), speech: () => JSON.stringify(speech()), blocks: () => JSON.stringify(blocks()),
     words: l => hl('word', l.map(x => range(x[0], x[1])).filter(Boolean)),
-    state: () => ({ page, pages, anchor, total }),
+    state: () => ({ page, pages, anchor, here, total }),
     snippet: () => text(anchor, anchor + 140).replace(/\s+/g, ' ').trim(),
     auto(v) { auto = v; last = 0; if (v) requestAnimationFrame(step); },
     turnPageTo(p) { if (S.paged) { page = Math.max(0, Math.min(pages - 1, p)); show(false); report(); } },
